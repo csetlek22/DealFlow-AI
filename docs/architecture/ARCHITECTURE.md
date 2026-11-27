@@ -20,8 +20,10 @@ DealFlow AI codebase without rewriting working functionality.
 
 ```
 src/
-├── app.py                 (entry point; Streamlit navigation → ui/)
-├── ui/                    (Streamlit pages, thin; call services, no domain rules)
+├── app.py                 (entry point; Streamlit main script)
+├── pages/                 (native Streamlit multipage wrappers; one per ui/ page)
+│   └── 1_Ideas.py         (→ ui/ideas.py)
+├── ui/                    (Streamlit page logic, thin; call services, no domain rules)
 │   ├── overview.py ideas.py prospects.py outreach_queue.py
 │   ├── conversations.py insights.py settings.py
 │   └── components.py      (shared widgets: note editor, char counter, copy)
@@ -105,7 +107,7 @@ and `uv.lock`; `GOOGLE_API_KEY` is no longer required or read anywhere.
 | `schemas.py` (Pydantic models) | Keep + extend |
 | `orchestrator.py` (LangGraph discovery pipeline) | Refactor: extract state machine + qualify logic; keep graph as `agents/discovery_graph.py` |
 | `email_service.py` | Keep as-is (legacy path); move under `integrations/` |
-| `app.py` (single-page UI) | Replace with multipage `ui/`; migrate approval flow into Outreach/Conversations |
+| `app.py` (single-page UI) | Keep as native Streamlit main script; multipage via `src/pages/` wrappers over `ui/`; migrate approval flow into Outreach/Conversations |
 | Notion CRM read/dedup + write | Migrate to local SQLite (approved, ADR-002); keep a read-only Notion import path for the one-time migration |
 | `state.db` (LangGraph checkpoints) | Keep for graph checkpoints only; new app data goes to `dealflow.db` (approved schema) |
 

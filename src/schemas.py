@@ -1,6 +1,6 @@
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class CompanyCandidate(BaseModel):
@@ -133,3 +133,29 @@ class EmailDraft(BaseModel):
 
     subject: str
     body: str
+
+
+class PlaybookConfig(BaseModel):
+    """Configuration describing how to discover, qualify, and converse for one idea.
+
+    Fields are intentionally optional with safe defaults: a playbook is editable
+    configuration data, not validated business logic. ``problem_hypothesis``
+    captures the customer's problem; the idea's own ``hypothesis`` is a separate
+    field on the idea row.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    target_industries: list[str] = Field(default_factory=list)
+    job_titles: list[str] = Field(default_factory=list)
+    company_size: str = ""
+    geography: str = ""
+    problem_hypothesis: str = ""
+    qualification_criteria: list[str] = Field(default_factory=list)
+    discovery_questions: list[str] = Field(default_factory=list)
+    required_evidence: list[str] = Field(default_factory=list)
+    invitation_guidelines: str = ""
+    language: Literal["en", "tr"] = "en"
+    tone: str = ""
+    disqualification_criteria: list[str] = Field(default_factory=list)
+    success_criteria: list[str] = Field(default_factory=list)
