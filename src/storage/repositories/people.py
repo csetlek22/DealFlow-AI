@@ -1,6 +1,6 @@
 """Person repository (shared across ideas)."""
 
-from storage.identities import person_dedup_key
+from domain.dedup import normalize_linkedin_url, person_dedup_key
 from storage.ids import new_ulid, now_iso
 
 
@@ -10,6 +10,24 @@ def find_by_dedup_key(conn, dedup_key):
         "SELECT id, name, dedup_key FROM people WHERE dedup_key = ?",
         (dedup_key,),
     ).fetchone()
+
+
+def get_person(conn, person_id):
+    """Return a person row, or ``None``."""
+    return conn.execute(
+        "SELECT id, organization_id, name, title, linkedin_url, "
+        "       linkedin_url_normalized, email, dedup_key "
+        "FROM people WHERE id = ?",
+        (person_id,),
+    ).fetchone()
+
+
+def list_people(conn):
+    """Return people ordered by display name."""
+    return conn.execute(
+        "SELECT id, organization_id, name, title, linkedin_url, email "
+        "FROM people ORDER BY name ASC"
+    ).fetchall()
 
 
 def upsert_person(
@@ -28,11 +46,17 @@ def upsert_person(
 ):
     """Insert a person, or return the existing one by identity (dedup key).
 
-    Returns ``(id, created)``. Identity is ``linkedin_url`` when present, else a
-    computed ``name|org`` key; emails are a hint, never authoritative.
+    Returns ``(id, created)``. Identity is the normalized LinkedIn profile URL
+    when present, else a computed ``name|org`` key; emails are a hint, never
+    authoritative. The original LinkedIn URL is preserved in ``linkedin_url``;
+    the canonical identity form is stored in ``linkedin_url_normalized`` (D3).
     """
     name = (name or "").strip()
-    dedup_key = person_dedup_key(name, organization_id, linkedin_url)
+    raw_linkedin = (linkedin_url or "").strip() or None
+    linkedin_normalized = (
+        normalize_linkedin_url(raw_linkedin) if raw_linkedin else None
+    )
+    dedup_key = person_dedup_key(name, organization_id, raw_linkedin)
 
     existing = find_by_dedup_key(conn, dedup_key)
     if existing is not None:
@@ -42,10 +66,25 @@ def upsert_person(
     ts = now or now_iso()
     conn.execute(
         "INSERT INTO people "
-        "(id, organization_id, name, title, linkedin_url, email, email_source, "
-        " confidence, source_url, retrieved_at, dedup_key, created_at, updated_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (person_id, organization_id, name, title, linkedin_url, email,
-         email_source, confidence, source_url, retrieved_at, dedup_key, ts, ts),
+        "(id, organization_id, name, title, linkedin_url, linkedin_url_normalized, "
+        " email, email_source, confidence, source_url, retrieved_at, dedup_key, "
+        " created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            person_id,
+            organization_id,
+            name,
+            title,
+            raw_linkedin,
+            linkedin_normalized,
+            email,
+            email_source,
+            confidence,
+            source_url,
+            retrieved_at,
+            dedup_key,
+            ts,
+            ts,
+        ),
     )
     return person_id, True

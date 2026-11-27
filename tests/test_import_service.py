@@ -78,14 +78,14 @@ def test_read_crm_pages_uses_v3_data_sources_and_paginates():
 def test_read_crm_pages_derives_domain_from_name_hint():
     fake = FakeNotion("ds-1", [([_page("acme.com")], False, None)])
     pages = read_crm_pages(fake, "db-1")
-    assert pages == [{"name": "acme.com", "email": "", "domain": "acme.com"}]
+    assert pages == [{"id": "", "name": "acme.com", "email": "", "domain": "acme.com"}]
 
 
 def test_import_notion_crm_is_idempotent(tmp_path, monkeypatch):
     pages = [
-        {"name": "Acme Corp", "email": "jane@acme.com", "domain": "acme.com"},
-        {"name": "Globex", "email": "", "domain": "globex.com"},
-        {"name": "No Domain Co", "email": "", "domain": ""},
+        {"id": "p-acme", "name": "Acme Corp", "email": "jane@acme.com", "domain": "acme.com"},
+        {"id": "p-globex", "name": "Globex", "email": "", "domain": "globex.com"},
+        {"id": "p-nodomain", "name": "No Domain Co", "email": "", "domain": ""},
     ]
     monkeypatch.setattr(
         "services.import_service.read_crm_pages",
@@ -111,7 +111,7 @@ def test_import_dedups_by_domain_even_when_name_differs(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "services.import_service.read_crm_pages",
         lambda client, database_id: [
-            {"name": "Acme Corp", "email": "jane@acme.com", "domain": "acme.com"},
+            {"id": "p-acme", "name": "Acme Corp", "email": "jane@acme.com", "domain": "acme.com"},
         ],
     )
     conn = connect(str(tmp_path / "dealflow.db"))
@@ -121,7 +121,7 @@ def test_import_dedups_by_domain_even_when_name_differs(tmp_path, monkeypatch):
         monkeypatch.setattr(
             "services.import_service.read_crm_pages",
             lambda client, database_id: [
-                {"name": "Acme (renamed)", "email": "", "domain": "acme.com"},
+                {"id": "p-acme", "name": "Acme (renamed)", "email": "", "domain": "acme.com"},
             ],
         )
         result = import_notion_crm(conn, object(), "db-123")
@@ -129,5 +129,30 @@ def test_import_dedups_by_domain_even_when_name_differs(tmp_path, monkeypatch):
         assert result == {"imported": 0, "seen": 1}, result
         names, _ = list_names_and_domains(conn)
         assert names == {"Acme Corp"}, names
+    finally:
+        conn.close()
+
+
+def test_import_domainless_page_without_id_routes_to_review(tmp_path, monkeypatch):
+    # A page with no stable id and no domain cannot be idempotently matched by
+    # source identity, so a re-import creates a second, review-flagged org.
+    monkeypatch.setattr(
+        "services.import_service.read_crm_pages",
+        lambda client, database_id: [
+            {"id": "", "name": "No Domain Co", "email": "", "domain": ""},
+        ],
+    )
+    conn = connect(str(tmp_path / "dealflow.db"))
+    try:
+        import_notion_crm(conn, object(), "db-123")
+        result = import_notion_crm(conn, object(), "db-123")
+
+        assert result == {"imported": 1, "seen": 1}, result
+        reviews = conn.execute(
+            "SELECT reason, status FROM dedup_reviews"
+        ).fetchall()
+        assert [(r["reason"], r["status"]) for r in reviews] == [
+            ("name_without_domain", "pending")
+        ]
     finally:
         conn.close()

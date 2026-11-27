@@ -5,7 +5,7 @@ never modified. This module is used only by the one-time import service; the
 application's runtime system of record is SQLite.
 """
 
-from storage.identities import email_domain, extract_domain
+from domain.dedup import email_domain, extract_domain
 
 
 def _name_domain_hint(name):
@@ -19,7 +19,8 @@ def _name_domain_hint(name):
 def read_crm_pages(client, database_id):
     """Read CRM pages from a Notion database's linked data source.
 
-    Returns a list of ``{"name", "email", "domain"}`` dicts. Read-only: the
+    Returns a list of ``{"id", "name", "email", "domain"}`` dicts, where ``id``
+    is the Notion page id (used as a stable import source key). Read-only: the
     Notion database is queried, never created, updated, or deleted.
     """
     database = client.databases.retrieve(database_id=database_id)
@@ -50,7 +51,9 @@ def read_crm_pages(client, database_id):
             if not domain:
                 domain = _name_domain_hint(name)
 
-            pages.append({"name": name, "email": email, "domain": domain})
+            pages.append(
+                {"id": page.get("id", ""), "name": name, "email": email, "domain": domain}
+            )
 
         if not response.get("has_more"):
             break

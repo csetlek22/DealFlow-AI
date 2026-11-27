@@ -7,9 +7,10 @@ REPO = Path(__file__).resolve().parent.parent
 SRC = REPO / "src"
 sys.path.insert(0, str(SRC))
 
-from storage.identities import (
+from domain.dedup import (
     email_domain,
     extract_domain,
+    normalize_linkedin_url,
     normalize_name,
     person_dedup_key,
 )
@@ -39,9 +40,28 @@ def test_email_domain():
 def test_person_dedup_key_prefers_linkedin():
     assert (
         person_dedup_key("Jane", "org-1", "https://linkedin.com/in/jane")
-        == "linkedin:https://linkedin.com/in/jane"
+        == "linkedin:linkedin.com/in/jane"
     )
 
 
 def test_person_dedup_key_falls_back_to_name_and_org():
     assert person_dedup_key(" Jane ", "org-1") == "name:jane|org:org-1"
+
+
+def test_normalize_linkedin_url_canonicalizes_in_profile():
+    assert (
+        normalize_linkedin_url("https://www.linkedin.com/in/JaneDoe/?utm=x#s")
+        == "linkedin.com/in/janedoe"
+    )
+    assert (
+        normalize_linkedin_url("https://linkedin.com/in/jane/")
+        == "linkedin.com/in/jane"
+    )
+    assert normalize_linkedin_url("linkedin.com/in/jane") == "linkedin.com/in/jane"
+
+
+def test_normalize_linkedin_url_rejects_unsupported_patterns():
+    assert normalize_linkedin_url("https://linkedin.com/company/acme") == ""
+    assert normalize_linkedin_url("https://example.com/in/jane") == ""
+    assert normalize_linkedin_url("") == ""
+    assert normalize_linkedin_url(None) == ""

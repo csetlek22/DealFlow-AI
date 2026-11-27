@@ -100,18 +100,18 @@ def test_organization_domain_is_unique(conn):
         _insert_org(conn, name="Acme Two", domain="acme.com")
 
 
-def test_person_linkedin_url_is_unique(conn):
+def test_person_linkedin_normalized_is_unique(conn):
     ts = _ts()
     conn.execute(
-        "INSERT INTO people (id, name, linkedin_url, dedup_key, created_at, updated_at) "
+        "INSERT INTO people (id, name, linkedin_url_normalized, dedup_key, created_at, updated_at) "
         "VALUES (?, ?, ?, ?, ?, ?)",
-        (new_ulid(), "Jane", "https://linkedin.com/in/jane", "k1", ts, ts),
+        (new_ulid(), "Jane", "linkedin.com/in/jane", "k1", ts, ts),
     )
     with pytest.raises(sqlite3.IntegrityError):
         conn.execute(
-            "INSERT INTO people (id, name, linkedin_url, dedup_key, created_at, updated_at) "
+            "INSERT INTO people (id, name, linkedin_url_normalized, dedup_key, created_at, updated_at) "
             "VALUES (?, ?, ?, ?, ?, ?)",
-            (new_ulid(), "Jane Doe", "https://linkedin.com/in/jane", "k2", ts, ts),
+            (new_ulid(), "Jane Doe", "linkedin.com/in/jane", "k2", ts, ts),
         )
 
 

@@ -42,6 +42,7 @@ APP_TABLES = {
     "evidence",
     "tasks",
     "audit_events",
+    "dedup_reviews",
 }
 
 
@@ -56,12 +57,15 @@ def test_apply_migrations_creates_schema_and_tables(tmp_path):
     conn = open_connection(tmp_path / "dealflow.db")
     try:
         applied = apply_migrations(conn, REAL_MIGRATIONS)
-        assert applied == [1], applied
+        assert applied == [1, 2], applied
         assert _table_names(conn) == APP_TABLES | {"schema_migrations"}
-        version = conn.execute(
-            "SELECT version FROM schema_migrations"
-        ).fetchone()[0]
-        assert version == 1
+        versions = [
+            row["version"]
+            for row in conn.execute(
+                "SELECT version FROM schema_migrations ORDER BY version"
+            )
+        ]
+        assert versions == [1, 2]
     finally:
         conn.close()
 
@@ -69,12 +73,12 @@ def test_apply_migrations_creates_schema_and_tables(tmp_path):
 def test_apply_migrations_is_idempotent(tmp_path):
     conn = open_connection(tmp_path / "dealflow.db")
     try:
-        assert apply_migrations(conn, REAL_MIGRATIONS) == [1]
+        assert apply_migrations(conn, REAL_MIGRATIONS) == [1, 2]
         assert apply_migrations(conn, REAL_MIGRATIONS) == []
         count = conn.execute(
             "SELECT COUNT(*) FROM schema_migrations"
         ).fetchone()[0]
-        assert count == 1
+        assert count == 2
     finally:
         conn.close()
 
@@ -208,7 +212,7 @@ def test_backup_created_when_backup_dir_provided(tmp_path):
     try:
         apply_migrations(conn, REAL_MIGRATIONS, backup_dir=backup_dir)
         backups = list(backup_dir.glob("*.db"))
-        assert len(backups) == 1, backups
+        assert len(backups) == 2, backups
     finally:
         conn.close()
 

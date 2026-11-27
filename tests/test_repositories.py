@@ -40,13 +40,24 @@ def test_upsert_organization_dedups_by_domain(conn):
     assert row["name"] == "Acme Corp"
 
 
-def test_upsert_organization_dedups_domainless_by_normalized_name(conn):
-    org_id, created = upsert_organization(conn, name="  Acme, Inc.  ")
+def test_upsert_organization_domainless_name_match_routes_to_review(conn):
+    first_id, created = upsert_organization(conn, name="  Acme, Inc.  ")
     assert created is True
 
-    same_id, created_again = upsert_organization(conn, name="acme inc")
-    assert created_again is False
-    assert same_id == org_id
+    # A domain-less exact-name match is ambiguous: a new organization is created
+    # and flagged for review, never silently merged (issue #8).
+    second_id, created_again = upsert_organization(conn, name="acme inc")
+    assert created_again is True
+    assert second_id != first_id
+
+    reviews = conn.execute(
+        "SELECT organization_id, candidate_id, reason, status FROM dedup_reviews"
+    ).fetchall()
+    assert len(reviews) == 1
+    assert reviews[0]["organization_id"] == second_id
+    assert reviews[0]["candidate_id"] == first_id
+    assert reviews[0]["reason"] == "name_without_domain"
+    assert reviews[0]["status"] == "pending"
 
 
 def test_list_names_and_domains(conn):

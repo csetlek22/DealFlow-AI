@@ -11,7 +11,7 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from config import get_chat_model
 
 from storage.db import connect
-from storage.identities import extract_domain, normalize_name, email_domain
+from domain.dedup import extract_domain, normalize_name, email_domain
 from storage.ids import now_iso
 from storage.repositories.organizations import (
     list_names_and_domains,
