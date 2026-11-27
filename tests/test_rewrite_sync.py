@@ -73,7 +73,7 @@ class FakeGraphApp:
         return []
 
 
-def main():
+def test_rewrite_sync(monkeypatch):
     crm_received = []
 
     orchestrator = types.ModuleType("orchestrator")
@@ -91,8 +91,8 @@ def main():
     email_service = types.ModuleType("email_service")
     email_service.send_email = lambda to, subject, body: None
 
-    sys.modules["orchestrator"] = orchestrator
-    sys.modules["email_service"] = email_service
+    monkeypatch.setitem(sys.modules, "orchestrator", orchestrator)
+    monkeypatch.setitem(sys.modules, "email_service", email_service)
 
     at = AppTest.from_file(str(APP_PATH), default_timeout=60).run()
 
@@ -158,4 +158,6 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    import pytest
+
+    pytest.main([__file__, "-v"])

@@ -6,10 +6,20 @@ readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "ddgs>=9.16.0",
-    "langchain-google-genai>=4.4.0",
+    "langchain-openai>=1.7.0",
+    "langgraph>=1.2.15",
     "langgraph-checkpoint-sqlite>=3.1.1",
     "notion-client>=3.1.0",
     "python-dotenv>=1.2.3",
     "requests>=2.34.2",
     "streamlit>=1.64.0",
 ]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

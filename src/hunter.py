@@ -1,31 +1,10 @@
 """Hunter.io email enrichment provider."""
 
 import os
-from urllib.parse import urlsplit
 
 import requests
 
 HUNTER_ENDPOINT = "https://api.hunter.io/v2/domain-search"
-
-
-def _extract_domain(value):
-    """Normalize a URL or bare domain into a lowercased hostname."""
-    value = (value or "").strip()
-    if not value:
-        return ""
-
-    if "://" not in value:
-        value = "https://" + value
-
-    try:
-        host = urlsplit(value).netloc.lower()
-    except Exception:
-        return ""
-
-    if host.startswith("www."):
-        host = host[4:]
-
-    return host
 
 
 def enrich_email(domain, api_key=None):

@@ -1,15 +1,17 @@
-"""Regression tests for Notion duplicate-company filtering.
+"""Regression tests for duplicate-company filtering against the local SQLite CRM.
 
-These tests verify the notion-client 3.x data-source read path, fail-safe
-behavior when the CRM is unreachable, and exclusion of companies already
-present in the CRM (including the final post-qualification safety check).
+These tests verify that ``orchestrator.get_existing_crm_companies`` reads from
+SQLite (the system of record), fail-safe behavior when the CRM is unreachable,
+and exclusion of companies already present in the CRM (including the final
+post-qualification safety check).
 
 They are hermetic: no network access and no Streamlit import. They exercise the
-real ``orchestrator`` module with a fake Notion client and fake LLM/search
+real ``orchestrator`` module with a temporary SQLite database and fake LLM/search
 functions.
 """
 
 import io
+import os
 import sys
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -18,53 +20,13 @@ REPO = Path(__file__).resolve().parent.parent
 SRC = REPO / "src"
 sys.path.insert(0, str(SRC))
 
+# orchestrator reads this at import time and raises if missing. Inject a
+# hermetic dummy so the test runs without a real .env (the LLM is faked).
+os.environ.setdefault("DEEPSEEK_API_KEY", "test-deepseek-key")
+
 import orchestrator as o
 from schemas import CompanyCandidate, CompanyCandidateList
-
-
-def _page(company, email=None):
-    properties = {
-        "Company": {
-            "type": "title",
-            "title": [{"type": "text", "plain_text": company}],
-        },
-    }
-
-    if email:
-        properties["Contact Email"] = {"type": "email", "email": email}
-
-    return {"object": "page", "properties": properties}
-
-
-class FakeDataSources:
-    """Mimics notion-client 3.x ``data_sources.query`` (no ``databases.query``)."""
-
-    def __init__(self, batches):
-        self.batches = batches
-        self.cursors = []
-        self.call = 0
-
-    def query(self, **kwargs):
-        self.cursors.append(kwargs.get("start_cursor"))
-        results, has_more, next_cursor = self.batches[self.call]
-        self.call += 1
-        return {"results": results, "has_more": has_more, "next_cursor": next_cursor}
-
-
-class FakeDatabases:
-    """Mimics notion-client 3.x databases endpoint (retrieve only, no query)."""
-
-    def __init__(self, data_source_id):
-        self.data_source_id = data_source_id
-
-    def retrieve(self, **kwargs):
-        return {"data_sources": [{"id": self.data_source_id}]}
-
-
-class FakeNotion:
-    def __init__(self, data_source_id, batches):
-        self.databases = FakeDatabases(data_source_id)
-        self.data_sources = FakeDataSources(batches)
+from storage.repositories.organizations import upsert_organization
 
 
 class FakeLLM:
@@ -83,32 +45,26 @@ class FakeLLM:
         return self.discovery if self.invokes == 1 else self.qualification
 
 
-def test_get_existing_crm_companies_uses_v3_data_sources():
-    batches = [
-        ([_page("Acme Corp"), _page("Globex", email="jane@globex.com")], True, "c2"),
-        ([_page("Beta LLC", email="ops@beta.io")], False, None),
-    ]
+def test_get_existing_crm_companies_uses_sqlite(tmp_path):
+    db = tmp_path / "crm.db"
+    conn = o.connect(str(db))
+    upsert_organization(conn, name="Acme Corp", domain="acme.com")
+    upsert_organization(conn, name="Globex", domain="globex.com")
+    upsert_organization(conn, name="Beta LLC")  # no domain
+    conn.commit()
+    conn.close()
 
-    original = o.notion
-    fake = FakeNotion("ds-123", batches)
-    o.notion = fake
-
-    try:
-        names, domains = o.get_existing_crm_companies()
-    finally:
-        o.notion = original
+    names, domains = o.get_existing_crm_companies(db_path=str(db))
 
     assert names == {"Acme Corp", "Globex", "Beta LLC"}, names
-    assert domains == {"globex.com", "beta.io"}, domains
-    # Pagination passed the first next_cursor back as start_cursor.
-    assert fake.data_sources.cursors == [None, "c2"]
+    assert domains == {"acme.com", "globex.com"}, domains
 
 
-def test_generate_leads_fail_safe_on_notion_error():
+def test_generate_leads_fail_safe_on_crm_error():
     original = o.get_existing_crm_companies
 
-    def boom():
-        raise RuntimeError("Notion 401 Unauthorized")
+    def boom(db_path=None):
+        raise RuntimeError("sqlite3.OperationalError: no such table")
 
     o.get_existing_crm_companies = boom
 
@@ -122,9 +78,9 @@ def test_generate_leads_fail_safe_on_notion_error():
 
     assert result == [], result
     log = buf.getvalue()
-    assert "Notion CRM lookup failed" in log, log
+    assert "CRM lookup failed" in log, log
     assert "RuntimeError" in log, log
-    assert "Notion 401 Unauthorized" in log, log
+    assert "sqlite3.OperationalError" in log, log
 
 
 def test_generate_leads_excludes_existing_and_returns_new():
@@ -194,13 +150,7 @@ def test_unrelated_companies_are_not_matched():
     assert excluded == ["Motion"]
 
 
-def main():
-    test_get_existing_crm_companies_uses_v3_data_sources()
-    test_generate_leads_fail_safe_on_notion_error()
-    test_generate_leads_excludes_existing_and_returns_new()
-    test_unrelated_companies_are_not_matched()
-    print("NOTION_DEDUP_TESTS_OK")
-
-
 if __name__ == "__main__":
-    main()
+    import pytest
+
+    pytest.main([__file__, "-v"])

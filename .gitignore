@@ -10,6 +10,9 @@ state.db
 *.db-shm
 *.db-wal
 
+# Migration backups (VACUUM INTO output)
+backups/
+
 # Python
 __pycache__/
 *.py[cod]

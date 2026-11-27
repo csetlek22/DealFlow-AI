@@ -2,10 +2,14 @@
 
 DealFlow AI is a B2B lead-sourcing and outreach application. It discovers
 companies that match a target customer profile, filters out companies already
-in your Notion CRM, qualifies the remaining candidates, researches each
+in your CRM, qualifies the remaining candidates, researches each
 qualified company, finds a relevant decision maker, and drafts a personalized
 outreach email. A human reviews and approves every lead before anything is
 written to the CRM or sent by email.
+
+> **Direction:** the CRM system of record is migrating from Notion to a
+> local-first SQLite database (`dealflow.db`); Notion becomes an optional
+> read-only import source. See ADR-002 and `docs/architecture/DATA_MODEL.md`.
 
 ## Overview
 
@@ -22,14 +26,14 @@ hallucination by making the agents cite evidence they actually saw.
 ## Key Features
 
 - **Company discovery** via the Tavily search API (with DuckDuckGo fallback).
-- **Notion CRM duplicate filtering** so already-known companies are not proposed again.
-- **AI qualification** of discovered companies against the target profile using Google Gemini.
+- **CRM duplicate filtering** so already-known companies are not proposed again.
+- **AI qualification** of discovered companies against the target profile using DeepSeek.
 - **Multi-query company research** covering profile, news, hiring, leadership, and operations.
 - **Contact research** to identify a relevant decision maker from public sources.
 - **Hunter.io email enrichment** as an additional verified-email provider.
 - **Personalized outreach generation** with an editable draft and natural-language rewrite.
 - **Human approval** gate before any CRM write or email send.
-- **Notion CRM integration** for saving qualified leads.
+- **Local CRM (SQLite)** for saving qualified leads.
 - **Gmail/SMTP sending** for the approved email.
 - **LangGraph state machine** with SQLite checkpointing for per-company runs.
 - **Streamlit UI** with light and dark theme support.
@@ -39,7 +43,7 @@ hallucination by making the agents cite evidence they actually saw.
 ```text
 Discovery
    ↓
-Notion Duplicate Filtering
+CRM Duplicate Filtering
    ↓
 AI Qualification
    ↓
@@ -53,18 +57,18 @@ AI Outreach Generation
    ↓
 Human Approval
    ↓
-Notion CRM / Email
+CRM / Email
 ```
 
 1. **Discovery** — The master agent runs web searches for the target profile and extracts a broad list of candidate companies.
-2. **Notion Duplicate Filtering** — The Notion CRM is queried first, and any candidate that matches an existing CRM company is excluded before qualification.
-3. **AI Qualification** — Gemini selects the 5–10 candidates that best match the target profile.
+2. **CRM Duplicate Filtering** — The CRM is queried first, and any candidate that matches an existing CRM company is excluded before qualification.
+3. **AI Qualification** — DeepSeek selects the 5–10 candidates that best match the target profile.
 4. **Company Research** — Each qualified company is researched with multiple queries (profile, news, hiring, leadership, operations).
 5. **Contact Research** — A relevant decision maker is identified from public evidence.
 6. **Hunter Enrichment** — Hunter.io is queried for a verified email when a company domain is known.
 7. **AI Outreach Generation** — A personalized first-touch email is drafted.
 8. **Human Approval** — The run pauses for human review.
-9. **Notion CRM / Email** — Only after explicit approval is the lead saved to Notion and/or the email sent.
+9. **CRM / Email** — Only after explicit approval is the lead saved to the CRM and/or the email sent.
 
 ## Architecture
 
@@ -74,7 +78,7 @@ machine.
 | Module | Responsibility |
 | --- | --- |
 | `src/app.py` | Streamlit UI: input, approval, CRM/email actions, rewrite. |
-| `src/orchestrator.py` | LangGraph pipeline, discovery/qualification, Notion dedup, CRM writes. |
+| `src/orchestrator.py` | LangGraph pipeline, discovery/qualification, CRM dedup, CRM writes. |
 | `src/research.py` | Search providers (Tavily/DDGS), query building, result formatting. |
 | `src/hunter.py` | Hunter.io domain email enrichment. |
 | `src/prompts.py` | Prompt templates for each agent stage. |
@@ -83,15 +87,15 @@ machine.
 
 ```mermaid
 flowchart TD
-    A[Tavily Discovery] --> B[Notion Duplicate Filtering]
-    B --> C[Gemini Qualification]
+    A[Tavily Discovery] --> B[CRM Duplicate Filtering]
+    B --> C[DeepSeek Qualification]
     C --> D[Researcher: Company Research]
     D --> E[Analyst: Fit Scoring]
     E -->|fit_score >= 6| F[Contact Researcher + Hunter Enrichment]
     E -->|fit_score < 6| X[Rejected]
     F --> G[Copywriter: Email Draft]
     G --> H[Human Approval]
-    H -->|Approve| I[Notion CRM / Email]
+    H -->|Approve| I[CRM / Email]
     H -->|Feedback| G
 ```
 
@@ -124,28 +128,28 @@ DealFlow AI never acts on a lead automatically:
 
 ## Duplicate Prevention
 
-Before qualification, the app reads the Notion CRM and excludes companies that
-are already present:
+Before qualification, the app reads the CRM and excludes companies that are
+already present:
 
 - **Name matching** — company names are normalized (lowercased, punctuation stripped, whitespace collapsed) and compared.
 - **Domain matching** — a candidate's website domain is compared against domains extracted from the CRM (from domain-shaped company names and stored contact emails).
 - **Pagination** — the CRM is read in pages so the full database is covered.
 - **Final safety check** — the qualified result is filtered again against the CRM list.
 
-If the Notion CRM cannot be queried, the batch is skipped (the app returns no
-results rather than proposing duplicate companies).
+If the CRM cannot be queried, the batch is skipped (the app returns no results
+rather than proposing duplicate companies).
 
 ## Technology Stack
 
 - Python 3.10+
 - Streamlit
 - LangGraph (`langgraph-checkpoint-sqlite`)
-- Google Gemini (`langchain-google-genai`)
+- DeepSeek (via `langchain-openai`'s OpenAI-compatible client)
 - Tavily Search API
-- Notion API (`notion-client`)
+- Notion API (`notion-client`, optional — read-only migration only)
 - Hunter.io
 - SMTP / Gmail
-- SQLite (LangGraph checkpointing)
+- SQLite (system of record + LangGraph checkpointing)
 - Pydantic
 
 ## Project Structure
@@ -208,12 +212,14 @@ Copy the template and fill in your credentials:
 cp .env_example .env
 ```
 
-The following variables are required:
+Required variables (Notion values are optional and used only for the one-time
+read-only migration):
 
 ```env
-GOOGLE_API_KEY=your_key_here
+DEEPSEEK_API_KEY=your_key_here
 TAVILY_API_KEY=your_key_here
 HUNTER_API_KEY=your_key_here
+# Optional — only needed for the one-time Notion → SQLite import
 NOTION_TOKEN=your_token_here
 NOTION_DATABASE_ID=your_database_id_here
 sender_email=your_gmail_address@gmail.com
@@ -222,11 +228,11 @@ sender_password=your_16_character_app_password
 
 | Variable | Purpose |
 | --- | --- |
-| `GOOGLE_API_KEY` | Gemini API key for reasoning, qualification, and drafting. |
+| `DEEPSEEK_API_KEY` | DeepSeek API key for reasoning, qualification, and drafting. |
 | `TAVILY_API_KEY` | Tavily search API key for web discovery and research. |
 | `HUNTER_API_KEY` | Hunter.io key for verified email enrichment (optional, degrades gracefully). |
-| `NOTION_TOKEN` | Notion integration token for reading and writing the CRM. |
-| `NOTION_DATABASE_ID` | The Notion database used as the CRM. |
+| `NOTION_TOKEN` | Notion integration token (optional; only for the one-time read-only import). |
+| `NOTION_DATABASE_ID` | The Notion database to import from (optional). |
 | `sender_email` / `sender_password` | Gmail address and app password for SMTP sending. |
 
 The email sender also accepts the uppercase aliases `SENDER_EMAIL` and
@@ -245,17 +251,16 @@ qualified leads, and then approve, save, send, or rewrite each one.
 
 ```bash
 python -m compileall src tests
-python tests/test_notion_dedup.py
-python tests/test_rewrite_sync.py
+pytest
 ```
 
 The regression tests cover:
 
-- **Notion duplicate filtering** — the notion-client v3 `data_sources.query` path, fail-safe behavior, and exclusion of existing companies.
+- **CRM duplicate filtering** — the notion-client v3 `data_sources.query` read path, fail-safe behavior, and exclusion of existing companies.
 - **Rewrite synchronization** — that the rewritten draft is shown in the UI and used by subsequent CRM/email actions.
 
-The Notion test reads configuration from `.env`, so a configured environment is
-required to run it.
+Tests are hermetic: the Notion test injects dummy credentials and fakes the
+Notion client and LLM, so no `.env` or live credentials are required.
 
 ## Security and Privacy
 
@@ -266,7 +271,7 @@ required to run it.
 
 ## Limitations / Considerations
 
-- Requires valid Gemini, Tavily, and Notion credentials; Hunter and Gmail are needed for enrichment and sending.
+- Requires valid DeepSeek and Tavily credentials; Hunter and Gmail are needed for enrichment and sending. Notion is optional (migration only).
 - External API availability, quotas, and rate limits can affect throughput.
 - LLM output is non-deterministic and can vary between runs.
 - Search result quality influences discovery and qualification accuracy.
