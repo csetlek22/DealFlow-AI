@@ -41,3 +41,17 @@ def find_pending_for_org(conn, organization_id):
         "WHERE r.organization_id = ? AND r.status = 'pending'",
         (organization_id,),
     ).fetchall()
+
+
+def has_pending_review(conn, organization_id):
+    """Return ``True`` when the organization has any unresolved (pending) review.
+
+    An organization is unresolved whether it appears as the flagged organization
+    or as the candidate it might duplicate.
+    """
+    row = conn.execute(
+        "SELECT 1 FROM dedup_reviews WHERE status = 'pending' "
+        "AND (organization_id = ? OR candidate_id = ?) LIMIT 1",
+        (organization_id, organization_id),
+    ).fetchone()
+    return row is not None

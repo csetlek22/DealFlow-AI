@@ -32,6 +32,29 @@ def find_by_idea_and_person(conn, idea_id, person_id):
     ).fetchone()
 
 
+def get_prospect(conn, prospect_id):
+    """Return a prospect row by id, or ``None``."""
+    return conn.execute(
+        "SELECT id, idea_id, organization_id, person_id, state, rationale "
+        "FROM prospects WHERE id = ?",
+        (prospect_id,),
+    ).fetchone()
+
+
+def set_state(conn, prospect_id, state, now=None):
+    """Set a prospect's state and bump ``updated_at``; returns the updated row."""
+    ts = now or now_iso()
+    conn.execute(
+        "UPDATE prospects SET state = ?, updated_at = ? WHERE id = ?",
+        (state, ts, prospect_id),
+    )
+    return conn.execute(
+        "SELECT id, idea_id, organization_id, person_id, state FROM prospects "
+        "WHERE id = ?",
+        (prospect_id,),
+    ).fetchone()
+
+
 def find_org_level(conn, idea_id, organization_id):
     """Return the org-level (person not yet chosen) prospect, or ``None``."""
     return conn.execute(

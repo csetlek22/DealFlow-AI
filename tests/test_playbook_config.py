@@ -56,3 +56,27 @@ def test_playbook_config_rejects_wrong_list_type():
 def test_playbook_config_rejects_unknown_field():
     with pytest.raises(ValidationError):
         PlaybookConfig.model_validate({"target_industies": ["logistics"]})
+
+
+def test_playbook_config_invitation_note_max_chars_default():
+    assert PlaybookConfig().invitation_note_max_chars == 200
+
+
+def test_playbook_config_invitation_note_max_chars_custom():
+    cfg = PlaybookConfig.model_validate({"invitation_note_max_chars": 150})
+    assert cfg.invitation_note_max_chars == 150
+
+
+def test_playbook_config_rejects_nonpositive_invitation_note_max_chars():
+    with pytest.raises(ValidationError):
+        PlaybookConfig.model_validate({"invitation_note_max_chars": 0})
+
+
+def test_playbook_config_accepts_invitation_note_max_chars_at_200():
+    cfg = PlaybookConfig.model_validate({"invitation_note_max_chars": 200})
+    assert cfg.invitation_note_max_chars == 200
+
+
+def test_playbook_config_rejects_invitation_note_max_chars_over_200():
+    with pytest.raises(ValidationError):
+        PlaybookConfig.model_validate({"invitation_note_max_chars": 201})

@@ -135,6 +135,12 @@ class EmailDraft(BaseModel):
     body: str
 
 
+class InviteNote(BaseModel):
+    """A personalized LinkedIn connection-request note draft (T3)."""
+
+    note: str
+
+
 class PlaybookConfig(BaseModel):
     """Configuration describing how to discover, qualify, and converse for one idea.
 
@@ -155,6 +161,7 @@ class PlaybookConfig(BaseModel):
     discovery_questions: list[str] = Field(default_factory=list)
     required_evidence: list[str] = Field(default_factory=list)
     invitation_guidelines: str = ""
+    invitation_note_max_chars: int = Field(default=200, ge=1, le=200)
     language: Literal["en", "tr"] = "en"
     tone: str = ""
     disqualification_criteria: list[str] = Field(default_factory=list)

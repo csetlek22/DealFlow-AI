@@ -217,3 +217,38 @@ If HUMAN FEEDBACK is provided:
 - Preserve factual accuracy.
 - Keep the email concise.
 """
+
+
+INVITE_NOTE_PROMPT = """
+You are a senior B2B outreach strategist writing a LinkedIn connection-request note.
+
+PROSPECT:
+- Name: {person_name}
+- Title: {person_title}
+- Organization: {organization}
+- Industry: {industry}
+
+IDEA / HYPOTHESIS:
+{idea_hypothesis}
+
+PERSONALIZATION RATIONALE:
+{rationale}
+
+PLAYBOOK GUIDELINES:
+{guidelines}
+
+TONE:
+{tone}
+
+LANGUAGE: write the note in {language}.
+
+Write a short, personalized LinkedIn connection-request note of at most
+{max_chars} characters.
+
+Hard rules:
+- Never fabricate personal details, mutual connections, or shared experiences.
+- Only use facts given in the PROSPECT and PERSONALIZATION RATIONALE sections.
+- Do not invent a relationship, common acquaintance, or shared history.
+- Be specific to the prospect's business context when the rationale supports it.
+- Output only the note.
+"""

@@ -130,6 +130,12 @@ def _render_playbook_editor(conn, idea_id):
         invitation_guidelines = st.text_input(
             "Invitation guidelines", value=current.invitation_guidelines
         )
+        invitation_note_max_chars = st.number_input(
+            "Invitation note max characters",
+            min_value=1,
+            max_value=200,
+            value=current.invitation_note_max_chars,
+        )
         language = st.selectbox(
             "Language", ["en", "tr"], index=0 if current.language == "en" else 1
         )
@@ -154,6 +160,7 @@ def _render_playbook_editor(conn, idea_id):
                 "discovery_questions": _text_to_list(discovery_questions),
                 "required_evidence": _text_to_list(required_evidence),
                 "invitation_guidelines": invitation_guidelines,
+                "invitation_note_max_chars": invitation_note_max_chars,
                 "language": language,
                 "tone": tone,
                 "disqualification_criteria": _text_to_list(disqualification_criteria),

@@ -49,8 +49,8 @@ def find_by_source_key(conn, source_key):
 def get_organization(conn, organization_id):
     """Return an organization row by id, or ``None``."""
     return conn.execute(
-        "SELECT id, name, name_normalized, domain, source_key FROM organizations "
-        "WHERE id = ?",
+        "SELECT id, name, name_normalized, domain, industry, source_key "
+        "FROM organizations WHERE id = ?",
         (organization_id,),
     ).fetchone()
 
