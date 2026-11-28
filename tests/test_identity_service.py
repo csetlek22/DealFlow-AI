@@ -19,7 +19,7 @@ REPO = Path(__file__).resolve().parent.parent
 SRC = REPO / "src"
 sys.path.insert(0, str(SRC))
 
-from domain.connection_state import ConcurrentOutreachViolation
+from domain.connection_state import ConcurrentOutreachViolation, InvalidTransition
 from domain.dedup import MatchDecision, ReviewReason
 from services import identity_service, idea_service
 from storage.db import connect
@@ -301,6 +301,26 @@ def test_attach_person_rejects_org_mismatch(conn):
         )
 
     # Nothing was written for the blocked attach.
+    count = conn.execute("SELECT COUNT(*) FROM prospects").fetchone()[0]
+    assert count == 0
+
+
+def test_attach_person_rejects_post_acceptance_state(conn):
+    idea_id = _make_idea(conn)
+    org = _make_org(conn, name="Acme", domain="acme.com")
+    person_id, _ = _make_person(conn, name="Jane", organization_id=org.id)
+
+    for state in ("ACCEPTED_VERIFIED", "MESSAGE_READY", "OPTED_OUT"):
+        with pytest.raises(InvalidTransition):
+            identity_service.attach_person_to_idea(
+                conn,
+                idea_id=idea_id,
+                organization_id=org.id,
+                person_id=person_id,
+                state=state,
+            )
+
+    # Nothing was written for any of the blocked attaches.
     count = conn.execute("SELECT COUNT(*) FROM prospects").fetchone()[0]
     assert count == 0
 

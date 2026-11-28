@@ -8,7 +8,7 @@ writes to the database or decides rules.
 
 import streamlit as st
 
-from domain.connection_state import ConcurrentOutreachViolation
+from domain.connection_state import ConcurrentOutreachViolation, DoNotContactError
 from services import identity_service, idea_service
 from storage.db import connect
 
@@ -144,6 +144,8 @@ def _render_attach_person(conn):
                 st.success("Prospect attached.")
                 st.rerun()
             except ConcurrentOutreachViolation as exc:
+                st.error(f"Cannot attach: {exc}")
+            except DoNotContactError as exc:
                 st.error(f"Cannot attach: {exc}")
             except ValueError as exc:
                 st.error(f"Cannot attach: {exc}")

@@ -1,20 +1,25 @@
-"""Reusable Streamlit components for the outreach queue (T3).
+"""Reusable Streamlit components for the outreach queue (T3/T4).
 
 The invitation-note editor is the single per-prospect component: an editable
-note, a language toggle, a character counter, a copy affordance, and the manual
-"invitation sent" confirmation. All mutations go through ``outreach_service``;
-nothing here sends to LinkedIn.
+note, a language toggle, a character counter, a copy affordance, the manual
+"invitation sent" confirmation, and (T4) the manual verified-acceptance
+recording plus terminal state actions. All mutations go through
+``outreach_service`` or ``connection_service``; nothing here sends to LinkedIn.
 """
 
 import streamlit as st
 
 from domain.connection_state import (
+    ACCEPTANCE_METHODS,
+    ALLOWED_TRANSITIONS,
+    TERMINAL_STATES,
+    DoNotContactError,
     GateViolation,
     InvalidTransition,
     UnresolvedReviewError,
 )
 from domain.invite_note import InviteNoteTooLong
-from services import outreach_service
+from services import connection_service, identity_service, outreach_service
 
 
 def _seed_widgets(item):
@@ -27,11 +32,63 @@ def _seed_widgets(item):
         )
 
 
+def _render_acceptance(conn, item):
+    pid = item["prospect_id"]
+    st.markdown("#### Record verified acceptance")
+    st.caption(
+        "Acceptance must be explicitly verified — a reply to the invitation "
+        "is not acceptance."
+    )
+    method = st.selectbox(
+        "How was acceptance verified?",
+        ACCEPTANCE_METHODS,
+        key=f"acceptance_method_{pid}",
+    )
+    if st.button("Record acceptance", key=f"accept_{pid}"):
+        try:
+            connection_service.record_acceptance(
+                conn, prospect_id=pid, accepted_by="user", acceptance_method=method
+            )
+            st.success("Acceptance verified and recorded.")
+            st.rerun()
+        except (GateViolation, UnresolvedReviewError, DoNotContactError, ValueError) as exc:
+            st.error(f"Cannot record acceptance: {exc}")
+
+
+def _render_terminal_actions(conn, item):
+    """Render opt-out/decline/disconnect where the transition table allows them."""
+    pid = item["prospect_id"]
+    state = item["state"]
+    allowed = ALLOWED_TRANSITIONS.get(state, frozenset())
+
+    actions = [
+        ("Opt out", "OPTED_OUT", connection_service.record_opt_out),
+        ("Decline", "DECLINED", connection_service.record_decline),
+        ("Disconnect", "DISCONNECTED", connection_service.record_disconnect),
+    ]
+    enabled = [a for a in actions if a[1] in allowed]
+    if not enabled:
+        return
+
+    st.markdown("#### Terminal actions")
+    cols = st.columns(len(enabled))
+    for col, (label, _to_state, fn) in zip(cols, enabled):
+        key = f"{label.lower().replace(' ', '_')}_{pid}"
+        if col.button(label, key=key):
+            try:
+                fn(conn, prospect_id=pid)
+                st.success(f"Prospect marked {label.lower()}.")
+                st.rerun()
+            except (InvalidTransition, ValueError) as exc:
+                st.error(f"Could not {label.lower()}: {exc}")
+
+
 def render_invite_note_editor(conn, item):
-    """Render one prospect's invitation-note editor + send confirmation."""
+    """Render one prospect's invitation-note editor + acceptance controls."""
     pid = item["prospect_id"]
     state = item["state"]
     sent = item["sent_at"] is not None
+    accepted = item["accepted_at"] is not None
 
     _seed_widgets(item)
 
@@ -43,10 +100,52 @@ def render_invite_note_editor(conn, item):
         st.write(f"**Rationale:** {item['rationale']}")
     st.write(f"**State:** {state}")
 
+    if item.get("do_not_contact"):
+        st.warning(
+            f"Do Not Contact (reason: {item['dnc_reason'] or 'unspecified'}). "
+            "No further outreach is possible for this person."
+        )
+        return
+
+    if st.button("Block person (Do Not Contact)", key=f"block_{pid}"):
+        try:
+            identity_service.block_person(conn, person_id=item["person_id"])
+            st.success("Person blocked (Do Not Contact).")
+            st.rerun()
+        except ValueError as exc:
+            st.error(f"Could not block: {exc}")
+
+    if state in TERMINAL_STATES:
+        st.info(f"Terminal state: {state}. No further follow-up is possible.")
+        return
+
     if sent:
         st.success(
             f"Invitation sent at {item['sent_at']} by {item['sent_by'] or '—'}"
         )
+        if state == "INVITE_SENT":
+            _render_acceptance(conn, item)
+        elif accepted:
+            st.success(
+                f"Accepted at {item['accepted_at']} "
+                f"(method: {item['acceptance_method'] or '—'})."
+            )
+            if state == "ACCEPTED_VERIFIED":
+                if st.button("Mark message ready", key=f"message_ready_{pid}"):
+                    try:
+                        connection_service.mark_message_ready(
+                            conn, prospect_id=pid
+                        )
+                        st.success("Messaging unlocked.")
+                        st.rerun()
+                    except (
+                        InvalidTransition,
+                        UnresolvedReviewError,
+                        DoNotContactError,
+                        ValueError,
+                    ) as exc:
+                        st.error(f"Cannot unlock messaging: {exc}")
+        _render_terminal_actions(conn, item)
         return
 
     if state == "DISCOVERED":
@@ -57,10 +156,12 @@ def render_invite_note_editor(conn, item):
                 st.rerun()
             except (InvalidTransition, ValueError) as exc:
                 st.error(f"Could not qualify: {exc}")
+        _render_terminal_actions(conn, item)
         return
 
     if state == "REVIEW_REQUIRED":
         st.warning("Resolve the identity review before preparing an invitation.")
+        _render_terminal_actions(conn, item)
         return
 
     # QUALIFIED and INVITE_READY share the draft editor.
@@ -102,7 +203,7 @@ def render_invite_note_editor(conn, item):
             st.success("Draft saved.")
             st.rerun()
         except (InviteNoteTooLong, ValueError, GateViolation,
-                InvalidTransition, UnresolvedReviewError) as exc:
+                InvalidTransition, UnresolvedReviewError, DoNotContactError) as exc:
             st.error(f"Could not save: {exc}")
 
     if state == "INVITE_READY":
@@ -113,7 +214,9 @@ def render_invite_note_editor(conn, item):
                 )
                 st.success("Invitation recorded as sent.")
                 st.rerun()
-            except (GateViolation, InvalidTransition) as exc:
+            except (GateViolation, InvalidTransition, DoNotContactError) as exc:
                 st.error(f"Cannot record: {exc}")
     else:
         c3.caption("Save a draft to enable sending.")
+
+    _render_terminal_actions(conn, item)

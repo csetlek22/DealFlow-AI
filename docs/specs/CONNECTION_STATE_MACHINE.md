@@ -73,6 +73,34 @@ Only then does `record_acceptance(...)` advance to `ACCEPTED_VERIFIED`. A reply
 - **I6**: A person may have at most one prospect in a *non-terminal outreach*
   state across all ideas (cross-idea outreach uniqueness, below).
 
+## Do Not Contact (DNC)
+
+A **person-level** flag (migration `0003_person_dnc.sql`) that spans every idea
+and persists across restarts. It is stored on the shared `people` row as
+`do_not_contact` (with `dnc_reason`, `dnc_at`, `dnc_actor`).
+
+- **Set by** two things only:
+  - `OPTED_OUT` — when a prospect is marked opted-out, the person is also flagged
+    DNC (opt-out is a person-level "stop contacting me").
+  - an explicit `block_person` (reason `blocked`).
+- **Never set by** `DECLINED`, `DISCONNECTED`, or `CLOSED` — those stay
+  idea-scoped and leave the person reachable for a new campaign elsewhere.
+- **Blocks** (raises `DoNotContactError`): new invitation preparation
+  (`save_note`), invitation-send confirmation (`record_invitation_sent`),
+  outreach activation (`attach_person_to_idea` in an active state),
+  acceptance recording, and post-acceptance message preparation
+  (`mark_message_ready`).
+- **Does not block** pre-outreach research: `mark_qualified` and recording an
+  inbound `record_reply` remain allowed (DNC is about outreach, not evidence or
+  qualification).
+- **Enforcement** is transactional in the service layer, with an audit event on
+  every DNC change. The flag is forward-only in T4 — there is no reversal.
+- **Identity limitation**: DNC keys on `people.id` and therefore inherits the
+  existing deterministic person dedup (LinkedIn URL, else `name|org`). A
+  re-import under a genuinely different identity key can create a new `people`
+  row and is **not** detectable today; that residual ambiguity is tracked in T8
+  (#14), not claimed to be covered.
+
 ## Cross-idea outreach uniqueness
 
 A person may belong to multiple ideas, but must **not** have two simultaneously

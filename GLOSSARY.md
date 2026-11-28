@@ -77,6 +77,12 @@ that blur the distinctions below.
   uniqueness, invariant I6); terminal (`CLOSED`/`DECLINED`/`OPTED_OUT`/
   `DISCONNECTED`) and pre-outreach (`DISCOVERED`/`QUALIFIED`/`REVIEW_REQUIRED`)
   states do not count as active.
+- **Do Not Contact (DNC)** — a person-level, cross-idea flag stored on the shared
+  `people` row. Set when a person opts out (`OPTED_OUT`) or is explicitly
+  blocked; never by `DECLINED`/`DISCONNECTED`/`CLOSED`. It blocks all future
+  outreach (invitation preparation/send, activation, acceptance, messaging) and
+  persists across restarts. Enforced transactionally in the service layer with
+  an audit event on every change; no automatic reversal in T4.
 
 ## Evidence & validation
 

@@ -16,7 +16,8 @@ def get_person(conn, person_id):
     """Return a person row, or ``None``."""
     return conn.execute(
         "SELECT id, organization_id, name, title, linkedin_url, "
-        "       linkedin_url_normalized, email, dedup_key "
+        "       linkedin_url_normalized, email, dedup_key, "
+        "       do_not_contact, dnc_reason, dnc_at, dnc_actor "
         "FROM people WHERE id = ?",
         (person_id,),
     ).fetchone()
@@ -25,9 +26,32 @@ def get_person(conn, person_id):
 def list_people(conn):
     """Return people ordered by display name."""
     return conn.execute(
-        "SELECT id, organization_id, name, title, linkedin_url, email "
+        "SELECT id, organization_id, name, title, linkedin_url, email, "
+        "       do_not_contact, dnc_reason "
         "FROM people ORDER BY name ASC"
     ).fetchall()
+
+
+def set_dnc(conn, person_id, *, reason, actor, now=None):
+    """Turn on a person's global do-not-contact flag and return the row.
+
+    Forward-only in T4 (no reversal): sets ``do_not_contact = 1`` and records
+    who/when/why. The reason must be one of ``DNC_REASONS`` (enforced by the
+    service layer); here we persist whatever is given.
+    """
+    ts = now or now_iso()
+    conn.execute(
+        "UPDATE people SET do_not_contact = 1, dnc_reason = ?, dnc_at = ?, "
+        "dnc_actor = ?, updated_at = ? WHERE id = ?",
+        (reason, ts, actor, ts, person_id),
+    )
+    return conn.execute(
+        "SELECT id, organization_id, name, title, linkedin_url, "
+        "       linkedin_url_normalized, email, dedup_key, "
+        "       do_not_contact, dnc_reason, dnc_at, dnc_actor "
+        "FROM people WHERE id = ?",
+        (person_id,),
+    ).fetchone()
 
 
 def upsert_person(

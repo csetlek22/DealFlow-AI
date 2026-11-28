@@ -27,6 +27,7 @@ from storage.repositories import organizations as organizations_repo
 from storage.repositories import outreach as outreach_repo
 from storage.repositories import people as people_repo
 from storage.repositories import prospects as prospects_repo
+from services import dnc as dnc_guard
 from services import idea_service
 
 DISCOVERED = "DISCOVERED"
@@ -155,6 +156,8 @@ def save_note(conn, *, prospect_id, note, language, actor="user"):
     if prospect is None:
         raise ValueError(f"Prospect not found: {prospect_id}")
 
+    dnc_guard.assert_person_not_dnc(conn, prospect["person_id"], action="prepare an invitation")
+
     cfg = _playbook_config(conn, prospect["idea_id"])
     invite_note.assert_within_limit(note, cfg.invitation_note_max_chars)
 
@@ -241,6 +244,8 @@ def record_invitation_sent(conn, *, prospect_id, sent_by, actor="user"):
     prospect = prospects_repo.get_prospect(conn, prospect_id)
     if prospect is None:
         raise ValueError(f"Prospect not found: {prospect_id}")
+
+    dnc_guard.assert_person_not_dnc(conn, prospect["person_id"], action="record an invitation as sent")
 
     outreach_row = outreach_repo.find_by_prospect(conn, prospect_id)
     if outreach_row is None or not invite_note.is_non_empty(outreach_row["note"]):

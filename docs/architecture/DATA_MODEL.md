@@ -104,7 +104,11 @@ CREATE TABLE people (
     retrieved_at    TEXT,
     dedup_key       TEXT NOT NULL UNIQUE,         -- computed identity (see Dedup)
     created_at      TEXT NOT NULL,
-    updated_at      TEXT NOT NULL
+    updated_at      TEXT NOT NULL,
+    do_not_contact  INTEGER NOT NULL DEFAULT 0,   -- global DNC flag (person-scoped)
+    dnc_reason      TEXT,                         -- 'opted_out' | 'blocked'
+    dnc_at          TEXT,                         -- ISO-8601 UTC
+    dnc_actor       TEXT
 );
 CREATE UNIQUE INDEX idx_person_linkedin ON people(linkedin_url)
     WHERE linkedin_url IS NOT NULL AND linkedin_url != '';
@@ -168,7 +172,7 @@ CREATE TABLE outreach (
     sent_by           TEXT,
     accepted_at       TEXT,
     accepted_by       TEXT,
-    acceptance_method TEXT,                       -- profile-review | reply-observation | manual
+    acceptance_method TEXT,                       -- manual | profile-review
     created_at        TEXT NOT NULL,
     updated_at        TEXT NOT NULL
 );
@@ -318,6 +322,17 @@ real requirement (e.g. deep path analytics at scale) appears.
   a UI warning.
 - **Imports** reference a source (CSV / LinkedIn export) and dedup key; a
   re-import is a no-op for already-present rows.
+
+## Do Not Contact (DNC)
+
+A person-level, cross-idea suppression flag on `people` (`do_not_contact`,
+`dnc_reason`, `dnc_at`, `dnc_actor`; migration `0003_person_dnc.sql`). Set by
+`OPTED_OUT` (prospect) or an explicit `block_person`; never by
+`DECLINED`/`DISCONNECTED`/`CLOSED`. The service layer refuses all future
+outreach actions on a DNC person and writes an audit event on every change.
+There is no reversal in T4. Identity is the existing deterministic person dedup
+key; ambiguous (non-exact) person matching is not claimed and is tracked in T8
+(#14).
 
 ## Referential integrity, migrations, backups
 

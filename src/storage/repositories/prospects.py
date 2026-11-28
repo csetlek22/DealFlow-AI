@@ -35,8 +35,8 @@ def find_by_idea_and_person(conn, idea_id, person_id):
 def get_prospect(conn, prospect_id):
     """Return a prospect row by id, or ``None``."""
     return conn.execute(
-        "SELECT id, idea_id, organization_id, person_id, state, rationale "
-        "FROM prospects WHERE id = ?",
+        "SELECT id, idea_id, organization_id, person_id, state, rationale, "
+        "review_reason FROM prospects WHERE id = ?",
         (prospect_id,),
     ).fetchone()
 
@@ -51,6 +51,26 @@ def set_state(conn, prospect_id, state, now=None):
     return conn.execute(
         "SELECT id, idea_id, organization_id, person_id, state FROM prospects "
         "WHERE id = ?",
+        (prospect_id,),
+    ).fetchone()
+
+
+def route_to_review(conn, prospect_id, reason, now=None):
+    """Set ``REVIEW_REQUIRED`` + ``review_reason``; returns the updated row.
+
+    This is the exceptional routing for an existing connection that lacks a
+    recorded personalized invitation (issue #10). It is not part of the normal
+    transition table, so it bypasses ``assert_transition_allowed`` deliberately.
+    """
+    ts = now or now_iso()
+    conn.execute(
+        "UPDATE prospects SET state = 'REVIEW_REQUIRED', review_reason = ?, "
+        "updated_at = ? WHERE id = ?",
+        (reason, ts, prospect_id),
+    )
+    return conn.execute(
+        "SELECT id, idea_id, organization_id, person_id, state, review_reason "
+        "FROM prospects WHERE id = ?",
         (prospect_id,),
     ).fetchone()
 

@@ -78,7 +78,7 @@ src/
 (or equivalent) predicate plus an explicit transition table. `services/`
 `connection_service` is the **only** code that advances a prospect past
 `ACCEPTED_VERIFIED`. It requires: invitation recorded sent, note non-empty,
-acceptance verified with `{verified_by, verified_at, verification_method}`, and the
+acceptance verified with `{accepted_by, accepted_at, acceptance_method}`, and the
 contact not blocked/opted-out/disconnected/archived. A reply before acceptance never
 advances state.
 

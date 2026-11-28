@@ -69,6 +69,17 @@ def mark_sent(conn, prospect_id, sent_by, now=None):
     return cur.rowcount
 
 
+def mark_accepted(conn, prospect_id, accepted_by, acceptance_method, now=None):
+    """Record acceptance (who/when/how); returns rows updated."""
+    ts = now or now_iso()
+    cur = conn.execute(
+        "UPDATE outreach SET accepted_at = ?, accepted_by = ?, "
+        "acceptance_method = ?, updated_at = ? WHERE prospect_id = ?",
+        (ts, accepted_by, acceptance_method, ts, prospect_id),
+    )
+    return cur.rowcount
+
+
 def list_queue(conn):
     """Return the outreach queue: person-scoped prospects joined to their context.
 
@@ -84,8 +95,10 @@ def list_queue(conn):
         "  o.name AS organization_name, o.industry AS organization_industry, "
         "  pe.name AS person_name, pe.title AS person_title, "
         "  pe.linkedin_url AS person_linkedin_url, "
+        "  pe.do_not_contact AS do_not_contact, pe.dnc_reason AS dnc_reason, "
         "  out.id AS outreach_id, out.note, out.char_count, out.language, "
-        "  out.sent_at, out.sent_by "
+        "  out.sent_at, out.sent_by, out.accepted_at, out.accepted_by, "
+        "  out.acceptance_method "
         "FROM prospects p "
         "JOIN ideas i ON i.id = p.idea_id "
         "JOIN organizations o ON o.id = p.organization_id "

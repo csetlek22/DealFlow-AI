@@ -10,7 +10,13 @@ backstop — so a bare SQLite constraint error is never surfaced to the user.
 
 import sqlite3
 
-from domain.connection_state import ACTIVE_OUTREACH_STATES, ConcurrentOutreachViolation
+from domain.connection_state import (
+    ACTIVE_OUTREACH_STATES,
+    DNC_REASON_BLOCKED,
+    ConcurrentOutreachViolation,
+    assert_attachable_state,
+)
+from services import dnc as dnc_guard
 from storage.repositories import audit as audit_repo
 from storage.repositories import dedup_reviews as dedup_reviews_repo
 from storage.repositories import ideas as ideas_repo
@@ -146,6 +152,35 @@ def list_people(conn):
     return people_repo.list_people(conn)
 
 
+def block_person(conn, *, person_id, actor="user"):
+    """Mark a person as globally do-not-contact (reason 'blocked').
+
+    Person-scoped and spans every idea: once blocked, no outreach action on the
+    person can be activated, sent, accepted, or messaged (see the DNC guards).
+    Writes a transactional ``dnc_set`` audit event. Idempotent: re-blocking a
+    person that is already DNC still records a fresh audit row.
+    """
+    person = people_repo.get_person(conn, person_id)
+    if person is None:
+        raise ValueError(f"Person not found: {person_id}")
+
+    try:
+        people_repo.set_dnc(conn, person_id, reason=DNC_REASON_BLOCKED, actor=actor)
+        audit_repo.write_audit(
+            conn,
+            entity_type="person",
+            entity_id=person_id,
+            action="dnc_set",
+            actor=actor,
+            metadata={"reason": DNC_REASON_BLOCKED},
+        )
+        conn.commit()
+        return people_repo.get_person(conn, person_id)
+    except Exception:
+        conn.rollback()
+        raise
+
+
 # --- prospects ---
 
 def attach_person_to_idea(
@@ -163,6 +198,7 @@ def attach_person_to_idea(
     (non-terminal) outreach in another idea (I6). Returns
     ``{"id", "state", "created"}``.
     """
+    assert_attachable_state(state)
     if ideas_repo.get_idea(conn, idea_id) is None:
         raise ValueError(f"Idea not found: {idea_id}")
     person = people_repo.get_person(conn, person_id)
@@ -180,6 +216,7 @@ def attach_person_to_idea(
         )
 
     if state in ACTIVE_OUTREACH_STATES:
+        dnc_guard.assert_person_not_dnc(conn, person_id, action="activate outreach")
         existing = prospects_repo.find_active_outreach_for_person(
             conn, person_id, exclude_idea_id=idea_id
         )
