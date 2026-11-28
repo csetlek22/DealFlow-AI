@@ -1,9 +1,14 @@
 """Connection state machine mutator and strict acceptance gate (T4).
 
-This is the **only** module that mutates post-acceptance connection states. The
-acceptance gate (``can_enter_post_acceptance``) is enforced here, in the service
-layer, so the UI can never bypass it. Every state transition writes an
-``audit_events`` row in the same transaction as the mutation.
+Owns the gate, acceptance, message-ready, and terminal transitions. The
+message-driven transitions — ``MESSAGE_READY``/``DISCOVERY_ACTIVE`` →
+``AWAITING_REPLY`` on outbound delivery, and ``AWAITING_REPLY`` →
+``DISCOVERY_ACTIVE`` on inbound reply — are owned by
+``services/conversation_service.py`` (T5); both validate against
+``domain.connection_state``. The acceptance gate (``can_enter_post_acceptance``)
+is enforced here, in the service layer, so the UI can never bypass it. Every
+state transition writes an ``audit_events`` row in the same transaction as the
+mutation.
 
 Nothing here sends to LinkedIn (ADR-001): "acceptance" is the human recording
 that they verified the contact accepted the invitation — who, when, and how.

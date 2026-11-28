@@ -186,9 +186,15 @@ CREATE TABLE conversation_events (
     content       TEXT NOT NULL,
     authored_by   TEXT NOT NULL,                  -- user | ai
     source        TEXT NOT NULL,                  -- manual-entry | linkedin-export | paste
+    source_event_key TEXT,                        -- nullable idempotency key (T5)
     created_at    TEXT NOT NULL,
     UNIQUE (prospect_id, seq)
 );
+-- Source-aware idempotency: a repeated entry/import of the same message (same
+-- prospect + source + key) is a no-op; content is never used to dedupe.
+CREATE UNIQUE INDEX idx_conversation_event_source_key
+    ON conversation_events(prospect_id, source, source_event_key)
+    WHERE source_event_key IS NOT NULL AND source_event_key != '';
 
 -- Message drafts (never auto-sent)
 CREATE TABLE message_drafts (

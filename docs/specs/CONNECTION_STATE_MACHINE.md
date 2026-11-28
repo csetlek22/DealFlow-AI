@@ -2,7 +2,9 @@
 
 The lifecycle of an idea–prospect relationship. Deterministic, explicit, testable.
 Enforced in `domain/connection_state.py` (pure) and applied by
-`services/connection_service.py` (the only mutator).
+`services/connection_service.py` (gate, acceptance, message-ready, and terminal
+transitions) and `services/conversation_service.py` (message-driven transitions:
+outbound delivery and inbound reply, T5).
 
 ## States
 

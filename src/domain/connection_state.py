@@ -1,9 +1,12 @@
-"""Connection-state invariants and the strict acceptance gate (T2–T4).
+"""Connection-state invariants and the strict acceptance gate (T2–T5).
 
 The full 15-state machine and the acceptance gate live here as pure,
-deterministic rules with no I/O. ``services/connection_service.py`` is the only
-mutator that applies the post-acceptance states; ``services/outreach_service.py``
-and ``services/identity_service.py`` apply the pre-outreach slice (T2/T3).
+deterministic rules with no I/O. ``services/connection_service.py`` owns the
+gate, acceptance, readiness, and terminal transitions;
+``services/conversation_service.py`` owns the message-driven transitions
+(outbound delivery and inbound reply, T5); ``services/outreach_service.py`` and
+``services/identity_service.py`` apply the pre-outreach slice (T2/T3). Every
+mutator validates through this module's transition table.
 
 States and transitions are defined in
 ``docs/specs/CONNECTION_STATE_MACHINE.md``.
@@ -69,6 +72,12 @@ ACTIVE_OUTREACH_STATES = frozenset(
 ATTACHABLE_STATES = frozenset(
     {DISCOVERED, QUALIFIED, INVITE_READY, INVITE_SENT, REVIEW_REQUIRED}
 )
+
+# Post-acceptance messaging states: a contact has cleared the acceptance gate
+# and a conversation may be recorded (T5). These are the states the conversation
+# UI lists. Derived from the active-outreach set minus the pre-acceptance
+# invitation states, so the two definitions cannot drift apart.
+POST_ACCEPTANCE_STATES = ACTIVE_OUTREACH_STATES - frozenset({INVITE_READY, INVITE_SENT})
 
 # Acceptance methods a human may record. ADR-001: acceptance is never inferred
 # from a reply, so no reply-derived method is offered — each is an explicit,
@@ -171,6 +180,17 @@ def assert_transition_allowed(from_state, to_state):
         raise InvalidTransition(
             f"Cannot transition from {from_state!r} to {to_state!r}."
         )
+
+
+def can_record_outbound(state):
+    """Return ``True`` when an outbound message may be recorded from ``state``.
+
+    Outbound delivery is the ``MESSAGE_READY``/``DISCOVERY_ACTIVE`` →
+    ``AWAITING_REPLY`` transition in the approved table (T5). Used by the UI to
+    decide whether to show the outbound record form; the service still enforces
+    the transition with ``assert_transition_allowed``.
+    """
+    return AWAITING_REPLY in ALLOWED_TRANSITIONS.get(state, frozenset())
 
 
 def assert_attachable_state(state):
