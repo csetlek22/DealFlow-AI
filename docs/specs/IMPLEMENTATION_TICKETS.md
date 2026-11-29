@@ -153,10 +153,19 @@ ready for an agent.
 
 - **User-visible outcome:** pasting a reply extracts structured evidence, lists
   missing info, and drafts one editable follow-up question in the contact's
-  language; escalation/opt-out are surfaced; injection text is inert.
-- **Files/modules affected:** `src/agents/conversation_copilot.py` (LangGraph),
+  language; escalation/opt-out are surfaced; injection text cannot change
+  workflow state (structured output + no LLM control flow; extraction fidelity is
+  defense-in-depth, not guaranteed).
+- **Files/modules affected:** `src/agents/conversation_copilot.py`,
   `src/domain/evidence.py`, `src/services/evidence_service.py`,
   `src/ui/conversations.py`.
+- **Approved deviation:** the original sketch named a LangGraph graph here. The
+  copilot is implemented as a plain-function agent instead — no LangGraph
+  checkpoints for this linear, two-step (extract → draft) workflow. The
+  deterministic business rules (gate, DNC, escalation, opt-out, gap analysis,
+  evidence-class assignment) live in `domain/evidence.py` and the service layer;
+  the LLM only parses claims and drafts text via structured output. See
+  `docs/specs/CONVERSATION_COPILOT.md`.
 - **Dependencies:** T5.
 - **Acceptance tests:** golden conversations (en+tr) for extraction, gap analysis,
   single-question constraint, escalation/stop flags; injection test (scenarios 9,

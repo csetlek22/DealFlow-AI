@@ -170,6 +170,13 @@ def _backup(conn, backup_dir):
     backup_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
     dest = backup_dir / f"dealflow-{stamp}.db"
+    # Coarse-resolution clocks (notably Windows) can return the same timestamp
+    # for back-to-back migrations, so disambiguate on a collision rather than
+    # overwriting or failing with "output file already exists".
+    seq = 1
+    while dest.exists():
+        dest = backup_dir / f"dealflow-{stamp}-{seq}.db"
+        seq += 1
     quoted = str(dest).replace("'", "''")
     conn.execute(f"VACUUM INTO '{quoted}'")
     return dest

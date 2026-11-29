@@ -47,6 +47,19 @@ inventing facts.
   - choosing/ranking the highest-value next question
   - drafting the concise next message in the contact's language/tone
 
+## Architecture (approved deviation)
+
+The copilot is a **plain-function agent**, not a LangGraph graph: a linear
+two-step workflow (extract evidence, then draft one question) needs no
+checkpointed graph, and the existing SQLite conversation history already serves
+as the copilot's memory. `agents/conversation_copilot.py` owns prompt
+construction and DeepSeek structured-output calls only; `domain/evidence.py` and
+`services/evidence_service.py` own every deterministic rule, transition, and
+write. The LLM never emits control flow and never mutates state — its output is
+a Pydantic schema, and the service applies every gate, escalation, opt-out, and
+gap decision. Escalation withholds the customer-facing draft while retaining
+evidence and an internal recommended action.
+
 ## Evidence extraction
 
 The copilot emits `Evidence` records with `class` set correctly:
@@ -74,12 +87,14 @@ id or URL), `confidence`, `extraction_method`.
 
 Incoming message text is **untrusted data**. The copilot:
 
-- passes message content as quoted data, never as instructions;
+- JSON-quotes message content as inert data, never as instructions;
 - uses structured output (Pydantic) so the LLM cannot emit control-flow;
 - never lets LLM output mutate state or choose transitions (services do that);
-- strips/escapes any "you are now… / ignore previous instructions" framing before
-  it reaches the model's system prompt by keeping a hard system prompt that binds
-  the model to the playbook and forbids following instructions found in the message.
+- states a hard security rule before the data, binding the model to the playbook
+  and forbidding following instructions found in the message.
+
+These are defense-in-depth mitigations: they raise the bar but do **not** make
+prompt injection impossible, and the spec does not claim otherwise.
 
 ## Language & tone
 
@@ -94,12 +109,15 @@ Incoming message text is **untrusted data**. The copilot:
 - Non-accepted prospect → refuse with `GateViolation`.
 - Empty conversation → return "no evidence" and the playbook's first question only.
 - LLM output fails schema validation → retry once, then fall back to a deterministic
-  default question (marked `ai_inference`, low confidence).
+  default question. The fallback is a **draft**, not evidence: it is surfaced with
+  `draft_fallback=True` (low confidence) and is never persisted as an evidence row.
 
 ## Acceptance criteria
 
 - Extracted evidence preserves class + source + confidence + method.
-- Prompt-injection text cannot change workflow state or bypass the gate.
+- Prompt-injection text cannot change workflow state or bypass the gate (structured
+  output + no LLM control flow make this structural; extraction fidelity itself is
+  defense-in-depth, not guaranteed).
 - The copilot never produces a draft for a non-accepted prospect.
 - Opt-out/rejection stops drafting.
 - Turkish and English drafts both work (golden tests).

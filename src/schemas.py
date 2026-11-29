@@ -166,3 +166,32 @@ class PlaybookConfig(BaseModel):
     tone: str = ""
     disqualification_criteria: list[str] = Field(default_factory=list)
     success_criteria: list[str] = Field(default_factory=list)
+
+
+class ExtractedClaim(BaseModel):
+    """A single claim the copilot's LLM extracts from a customer message (T6).
+
+    ``kind`` distinguishes a direct ``statement`` from a model-drawn
+    ``inference``; the deterministic layer maps ``kind`` to an evidence class
+    (never merged). ``quote`` holds the verbatim customer words when present,
+    and ``supports_hypothesis`` is an optional signal that the claim supports
+    (``True``), contradicts (``False``), or leaves undetermined (``None``) the
+    idea's problem hypothesis.
+    """
+
+    text: str
+    kind: Literal["statement", "inference"] = "statement"
+    quote: str | None = None
+    supports_hypothesis: bool | None = None
+
+
+class EvidenceExtraction(BaseModel):
+    """Structured evidence extraction result (the LLM never emits control flow)."""
+
+    claims: list[ExtractedClaim] = Field(default_factory=list)
+
+
+class NextQuestion(BaseModel):
+    """A single, concise next discovery question drafted by the LLM (T6)."""
+
+    question: str

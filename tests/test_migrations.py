@@ -10,6 +10,7 @@ Covers:
 - ``-- no-foreign-keys`` migrations toggle foreign keys off/on around the work.
 """
 
+import shutil
 import sqlite3
 import sys
 from pathlib import Path
@@ -57,7 +58,7 @@ def test_apply_migrations_creates_schema_and_tables(tmp_path):
     conn = open_connection(tmp_path / "dealflow.db")
     try:
         applied = apply_migrations(conn, REAL_MIGRATIONS)
-        assert applied == [1, 2, 3, 4], applied
+        assert applied == [1, 2, 3, 4, 5], applied
         assert _table_names(conn) == APP_TABLES | {"schema_migrations"}
         versions = [
             row["version"]
@@ -65,7 +66,7 @@ def test_apply_migrations_creates_schema_and_tables(tmp_path):
                 "SELECT version FROM schema_migrations ORDER BY version"
             )
         ]
-        assert versions == [1, 2, 3, 4]
+        assert versions == [1, 2, 3, 4, 5]
     finally:
         conn.close()
 
@@ -89,15 +90,77 @@ def test_migration_0004_adds_conversation_source_event_key(tmp_path):
         conn.close()
 
 
+def test_migration_0005_adds_evidence_unique_index(tmp_path):
+    conn = open_connection(tmp_path / "dealflow.db")
+    try:
+        apply_migrations(conn, REAL_MIGRATIONS)
+        indexes = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index'"
+        ).fetchall()
+        assert "idx_evidence_claim" in {i["name"] for i in indexes}
+    finally:
+        conn.close()
+
+
+def test_migration_0005_preserves_existing_evidence(tmp_path):
+    d = tmp_path / "migrations"
+    d.mkdir()
+    for name in (
+        "0001_init.sql",
+        "0002_dedup_reviews.sql",
+        "0003_person_dnc.sql",
+        "0004_conversation_source_key.sql",
+    ):
+        shutil.copy(REAL_MIGRATIONS / name, d / name)
+
+    conn = open_connection(tmp_path / "dealflow.db")
+    try:
+        apply_migrations(conn, d)
+
+        # Evidence rows that predate 0005: the same claim from two different
+        # sources is legitimate (no unique index yet), so both insert cleanly.
+        # Foreign keys are off here because the raw rows reference a synthetic
+        # prospect id; the test is about the evidence index, not referential
+        # integrity.
+        conn.execute("PRAGMA foreign_keys = OFF")
+        for eid, source in (("e1", "s1"), ("e2", "s2")):
+            conn.execute(
+                "INSERT INTO evidence (id, prospect_id, class, claim, source, "
+                "confidence, extraction_method, supports_hypothesis, created_at) "
+                "VALUES (?, 'p1', 'customer_statement', 'we use spreadsheets', "
+                "?, 'high', 'llm-structured', NULL, '2024-01-01')",
+                (eid, source),
+            )
+        conn.commit()
+        conn.execute("PRAGMA foreign_keys = ON")
+
+        shutil.copy(
+            REAL_MIGRATIONS / "0005_evidence_idempotency.sql",
+            d / "0005_evidence_idempotency.sql",
+        )
+        assert apply_migrations(conn, d) == [5]
+
+        # Existing rows survive, and the unique index now exists.
+        count = conn.execute("SELECT COUNT(*) FROM evidence").fetchone()[0]
+        assert count == 2
+        indexes = {
+            row["name"]
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")
+        }
+        assert "idx_evidence_claim" in indexes
+    finally:
+        conn.close()
+
+
 def test_apply_migrations_is_idempotent(tmp_path):
     conn = open_connection(tmp_path / "dealflow.db")
     try:
-        assert apply_migrations(conn, REAL_MIGRATIONS) == [1, 2, 3, 4]
+        assert apply_migrations(conn, REAL_MIGRATIONS) == [1, 2, 3, 4, 5]
         assert apply_migrations(conn, REAL_MIGRATIONS) == []
         count = conn.execute(
             "SELECT COUNT(*) FROM schema_migrations"
         ).fetchone()[0]
-        assert count == 4
+        assert count == 5
     finally:
         conn.close()
 
@@ -231,7 +294,7 @@ def test_backup_created_when_backup_dir_provided(tmp_path):
     try:
         apply_migrations(conn, REAL_MIGRATIONS, backup_dir=backup_dir)
         backups = list(backup_dir.glob("*.db"))
-        assert len(backups) == 4, backups
+        assert len(backups) == 5, backups
     finally:
         conn.close()
 

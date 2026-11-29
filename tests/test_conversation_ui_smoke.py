@@ -107,3 +107,13 @@ def test_conversations_page_renders_history(tmp_path, monkeypatch):
     assert not at.exception
     # The recorded outbound message is rendered with its direction arrow.
     assert any("→" in m.value for m in at.markdown)
+
+
+def test_conversations_page_renders_copilot(tmp_path, monkeypatch):
+    db_path = str(tmp_path / "dealflow.db")
+    _seed(db_path)
+
+    at = _run_page(db_path, monkeypatch)
+
+    assert not at.exception
+    assert any(b.label == "Run copilot analysis" for b in at.button)

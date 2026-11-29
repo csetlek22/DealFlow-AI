@@ -42,9 +42,9 @@ src/
 │   ├── dedup.py              (normalization + identity keys)
 │   ├── scoring.py            (fit scoring rules, thresholds)
 │   └── invite_note.py        (char limit, language, tone rules)
-├── agents/                (LangGraph graphs; LLM only drafts/parses)
-│   ├── discovery_graph.py    (wraps existing orchestrator pipeline)
-│   ├── conversation_copilot.py
+├── agents/                (LLM only drafts/parses; never decides transitions)
+│   ├── discovery_graph.py    (LangGraph: wraps existing orchestrator pipeline)
+│   ├── conversation_copilot.py  (plain-function agent, not a graph — see §3)
 │   └── prompts/              (templates)
 ├── integrations/          (external I/O, all network boundaries)
 │   ├── search.py             (Tavily + DDGS fallback; extract from research.py)
@@ -66,6 +66,13 @@ src/
   bypass the gate.
 - **Agents never write state transitions or send anything.** They return drafts and
   structured parses; services apply deterministic rules.
+- **The Conversation Copilot is a plain-function agent, not a LangGraph graph.**
+  It is a linear two-step workflow (extract evidence, then draft one question) that
+  needs no checkpoints; the SQLite conversation history is its memory. Its module
+  (`src/agents/conversation_copilot.py`) owns prompt construction and DeepSeek
+  structured-output calls only, while `src/domain/evidence.py` and
+  `src/services/evidence_service.py` own every deterministic rule, transition, and
+  write (see `docs/specs/CONVERSATION_COPILOT.md`).
 - **Integrations are the only network I/O.** Domain/services never touch the network.
 - **SQLite is the system of record** (`dealflow.db`). LangGraph checkpoints stay
   in the separate `state.db`. Notion is an optional future sync target, not a
