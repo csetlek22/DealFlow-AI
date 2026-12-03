@@ -227,6 +227,7 @@ def test_extracts_evidence_with_source_provenance(conn):
             "confidence": rules.HIGH,
             "extraction_method": rules.LLM_STRUCTURED,
             "supports_hypothesis": None,
+            "category": None,
         }
     ]
     persisted = evidence_repo.list_evidence(conn, prospect_id)

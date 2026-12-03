@@ -214,6 +214,7 @@ def analyze_and_draft(conn, *, prospect_id, model=None, actor="user"):
                     "confidence": confidence,
                     "extraction_method": rules.LLM_STRUCTURED,
                     "supports_hypothesis": _hypothesis_support(claim.supports_hypothesis),
+                    "category": claim.category,
                 }
             )
 
@@ -263,6 +264,7 @@ def analyze_and_draft(conn, *, prospect_id, model=None, actor="user"):
                 confidence=ev["confidence"],
                 extraction_method=ev["extraction_method"],
             )
+            rules.assert_valid_category(ev["category"])
             evidence_repo.insert_evidence(
                 conn,
                 prospect_id=prospect_id,
@@ -272,6 +274,7 @@ def analyze_and_draft(conn, *, prospect_id, model=None, actor="user"):
                 confidence=ev["confidence"],
                 extraction_method=ev["extraction_method"],
                 supports_hypothesis=ev["supports_hypothesis"],
+                category=ev["category"],
             )
 
         unverified_id = None

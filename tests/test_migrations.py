@@ -58,7 +58,7 @@ def test_apply_migrations_creates_schema_and_tables(tmp_path):
     conn = open_connection(tmp_path / "dealflow.db")
     try:
         applied = apply_migrations(conn, REAL_MIGRATIONS)
-        assert applied == [1, 2, 3, 4, 5], applied
+        assert applied == [1, 2, 3, 4, 5, 6], applied
         assert _table_names(conn) == APP_TABLES | {"schema_migrations"}
         versions = [
             row["version"]
@@ -66,7 +66,7 @@ def test_apply_migrations_creates_schema_and_tables(tmp_path):
                 "SELECT version FROM schema_migrations ORDER BY version"
             )
         ]
-        assert versions == [1, 2, 3, 4, 5]
+        assert versions == [1, 2, 3, 4, 5, 6]
     finally:
         conn.close()
 
@@ -152,15 +152,70 @@ def test_migration_0005_preserves_existing_evidence(tmp_path):
         conn.close()
 
 
+def test_migration_0006_adds_evidence_category(tmp_path):
+    conn = open_connection(tmp_path / "dealflow.db")
+    try:
+        apply_migrations(conn, REAL_MIGRATIONS)
+        cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(evidence)").fetchall()
+        }
+        assert "category" in cols
+    finally:
+        conn.close()
+
+
+def test_migration_0006_preserves_existing_evidence_as_null(tmp_path):
+    d = tmp_path / "migrations"
+    d.mkdir()
+    for name in (
+        "0001_init.sql",
+        "0002_dedup_reviews.sql",
+        "0003_person_dnc.sql",
+        "0004_conversation_source_key.sql",
+        "0005_evidence_idempotency.sql",
+    ):
+        shutil.copy(REAL_MIGRATIONS / name, d / name)
+
+    conn = open_connection(tmp_path / "dealflow.db")
+    try:
+        apply_migrations(conn, d)
+
+        # Pre-0006 evidence: foreign keys are off because the raw row references
+        # a synthetic prospect id; the test is about the category column, not
+        # referential integrity.
+        conn.execute("PRAGMA foreign_keys = OFF")
+        conn.execute(
+            "INSERT INTO evidence (id, prospect_id, class, claim, source, "
+            "confidence, extraction_method, supports_hypothesis, created_at) "
+            "VALUES ('e1', 'p1', 'customer_statement', 'we use spreadsheets', "
+            "'s1', 'high', 'llm-structured', NULL, '2024-01-01')"
+        )
+        conn.commit()
+        conn.execute("PRAGMA foreign_keys = ON")
+
+        shutil.copy(
+            REAL_MIGRATIONS / "0006_evidence_category.sql",
+            d / "0006_evidence_category.sql",
+        )
+        assert apply_migrations(conn, d) == [6]
+
+        row = conn.execute("SELECT category FROM evidence WHERE id = 'e1'").fetchone()
+        # The historical category is unknown and must not be fabricated.
+        assert row["category"] is None
+    finally:
+        conn.close()
+
+
 def test_apply_migrations_is_idempotent(tmp_path):
     conn = open_connection(tmp_path / "dealflow.db")
     try:
-        assert apply_migrations(conn, REAL_MIGRATIONS) == [1, 2, 3, 4, 5]
+        assert apply_migrations(conn, REAL_MIGRATIONS) == [1, 2, 3, 4, 5, 6]
         assert apply_migrations(conn, REAL_MIGRATIONS) == []
         count = conn.execute(
             "SELECT COUNT(*) FROM schema_migrations"
         ).fetchone()[0]
-        assert count == 5
+        assert count == 6
     finally:
         conn.close()
 
@@ -294,7 +349,7 @@ def test_backup_created_when_backup_dir_provided(tmp_path):
     try:
         apply_migrations(conn, REAL_MIGRATIONS, backup_dir=backup_dir)
         backups = list(backup_dir.glob("*.db"))
-        assert len(backups) == 5, backups
+        assert len(backups) == 6, backups
     finally:
         conn.close()
 

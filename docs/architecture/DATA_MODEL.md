@@ -216,6 +216,7 @@ CREATE TABLE evidence (
     confidence          TEXT NOT NULL DEFAULT 'medium',
     extraction_method   TEXT NOT NULL,            -- human | llm-structured | search
     supports_hypothesis INTEGER,                  -- 1 | 0 | NULL (unverified)
+    category            TEXT,                     -- problem | existing_solution | workflow_cost | commercial_signal | other | NULL (unknown)
     created_at          TEXT NOT NULL
 );
 

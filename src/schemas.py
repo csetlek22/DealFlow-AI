@@ -183,6 +183,13 @@ class ExtractedClaim(BaseModel):
     kind: Literal["statement", "inference"] = "statement"
     quote: str | None = None
     supports_hypothesis: bool | None = None
+    category: Literal[
+        "problem",
+        "existing_solution",
+        "workflow_cost",
+        "commercial_signal",
+        "other",
+    ] | None = None
 
 
 class EvidenceExtraction(BaseModel):
