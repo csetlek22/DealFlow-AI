@@ -3,10 +3,13 @@ import uuid
 import streamlit as st
 from dotenv import load_dotenv
 from orchestrator import app, AgentState, generate_leads, QUALIFIED_SCORE, crm_node
+from config import ConfigError
 from email_service import send_email
+from logging_config import configure_logging
 
 
 load_dotenv()
+configure_logging()
 
 st.set_page_config(
     page_title="DealFlow AI",
@@ -121,10 +124,16 @@ if st.button("🔎 Start Batch Sourcing", use_container_width=True):
     if not target_profile.strip():
         st.error("Please enter a target customer profile.")
     else:
-        with st.spinner("Finding companies..."):
-            companies = generate_leads(target_profile)
+        try:
+            with st.spinner("Finding companies..."):
+                companies = generate_leads(target_profile)
+        except ConfigError as e:
+            companies = None
+            st.error(f"Configuration required — {e}")
 
-        if not companies:
+        if companies is None:
+            pass
+        elif not companies:
             st.warning("No suitable companies were found.")
         else:
             st.session_state.batch_companies = companies
@@ -159,6 +168,9 @@ if st.button("🔎 Start Batch Sourcing", use_container_width=True):
 
                     st.session_state.threads[company] = thread_id
 
+                except ConfigError as e:
+                    st.session_state.threads[company] = None
+                    st.error(f"{company}: configuration required — {e}")
                 except Exception as e:
                     st.session_state.threads[company] = None
                     st.error(f"{company}: processing failed — {e}")

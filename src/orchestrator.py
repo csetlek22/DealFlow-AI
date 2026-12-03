@@ -8,7 +8,8 @@ from dotenv import load_dotenv
 from langgraph.graph import StateGraph, END
 from langgraph.checkpoint.sqlite import SqliteSaver
 
-from config import get_chat_model
+from config import ConfigError, get_chat_model
+from logging_config import get_logger, redact
 
 from storage.db import connect
 from domain.dedup import extract_domain, normalize_name, email_domain
@@ -55,8 +56,24 @@ load_dotenv(ENV_FILE)
 NOTION_TOKEN = os.getenv("NOTION_TOKEN")
 NOTION_DATABASE_ID = os.getenv("NOTION_DATABASE_ID")
 
+logger = get_logger(__name__)
 
-llm = get_chat_model()
+# The model is constructed lazily so importing this module never requires
+# ``DEEPSEEK_API_KEY``. Call ``get_llm()`` from graph nodes instead.
+llm = None
+
+
+def get_llm():
+    """Return the shared chat model, building it on first use.
+
+    Raises ``ConfigError`` when ``DEEPSEEK_API_KEY`` is missing, which callers
+    surface as an actionable configuration error rather than a traceback.
+    """
+    global llm
+    if llm is None:
+        llm = get_chat_model()
+    return llm
+
 
 # Companies with a fit_score at or above this value are considered qualified.
 QUALIFIED_SCORE = 6
@@ -184,7 +201,7 @@ def generate_leads(target_profile):
     try:
         existing_names, existing_domains = get_existing_crm_companies()
     except Exception as e:
-        print(
+        logger.error(
             f"CRM lookup failed: {type(e).__name__}: {e} — "
             "skipping batch (fail-safe)."
         )
@@ -195,9 +212,9 @@ def generate_leads(target_profile):
         for name in existing_names
     }
 
-    print(f"Existing CRM companies loaded: {len(existing_names)}")
+    logger.info(f"Existing CRM companies loaded: {len(existing_names)}")
 
-    print("Master Agent: Discovering candidate companies via Tavily...")
+    logger.info("Master Agent: Discovering candidate companies via Tavily...")
 
     results = search_target_companies(
         profile,
@@ -210,11 +227,11 @@ def generate_leads(target_profile):
     )
 
     if not context.strip():
-        print("Master Agent: no search results found.")
+        logger.warning("Master Agent: no search results found.")
         return []
 
     try:
-        discovered = llm.with_structured_output(
+        discovered = get_llm().with_structured_output(
             CompanyCandidateList
         ).invoke(
             DISCOVERY_PROMPT.format(
@@ -228,14 +245,16 @@ def generate_leads(target_profile):
             limit=25,
         )
 
+    except ConfigError:
+        raise
     except Exception as e:
-        print(f"Discovery error: {e}")
+        logger.error(f"Discovery error: {redact(e)}")
         return []
 
-    print(f"Discovery candidates: {len(candidates)}")
+    logger.info(f"Discovery candidates: {len(candidates)}")
 
     if not candidates:
-        print("Master Agent: no candidates discovered.")
+        logger.warning("Master Agent: no candidates discovered.")
         return []
 
     candidates, excluded = _filter_existing(
@@ -247,16 +266,18 @@ def generate_leads(target_profile):
     if excluded:
         preview = ", ".join(excluded[:5])
         suffix = "..." if len(excluded) > 5 else ""
-        print(f"Excluded as existing ({len(excluded)}): {preview}{suffix}")
+        logger.info(
+            f"Excluded as existing ({len(excluded)}): {preview}{suffix}"
+        )
 
     if not candidates:
-        print("Master Agent: all candidates already exist in CRM.")
+        logger.info("Master Agent: all candidates already exist in CRM.")
         return []
 
-    print(f"Candidates sent for qualification: {len(candidates)}")
+    logger.info(f"Candidates sent for qualification: {len(candidates)}")
 
     try:
-        qualified = llm.with_structured_output(
+        qualified = get_llm().with_structured_output(
             CompanyCandidateList
         ).invoke(
             QUALIFICATION_PROMPT.format(
@@ -272,8 +293,10 @@ def generate_leads(target_profile):
             for candidate in qualified.candidates
         ]
 
+    except ConfigError:
+        raise
     except Exception as e:
-        print(f"Qualification error: {e}")
+        logger.error(f"Qualification error: {redact(e)}")
         companies = [
             candidate.company_name
             for candidate in candidates[:10]
@@ -288,7 +311,7 @@ def generate_leads(target_profile):
         if normalize_name(company) not in existing_set
     ]
 
-    print(f"Qualified companies: {len(companies)}")
+    logger.info(f"Qualified companies: {len(companies)}")
     return companies
 
 
@@ -311,7 +334,7 @@ def researcher_node(state):
         context = f"No reliable search results were found for {company}."
 
     try:
-        research = llm.with_structured_output(
+        research = get_llm().with_structured_output(
             CompanyResearch
         ).invoke(
             RESEARCHER_PROMPT.format(
@@ -323,8 +346,10 @@ def researcher_node(state):
 
         structured = research.model_dump()
 
+    except ConfigError:
+        raise
     except Exception as e:
-        print(f"Research error for {company}: {e}")
+        logger.error(f"Research error for {company}: {redact(e)}")
 
         structured = CompanyResearch(
             company_name=company,
@@ -345,7 +370,7 @@ def analyst_node(state):
     profile = state.get("target_profile") or DEFAULT_PROFILE
 
     try:
-        result = llm.with_structured_output(
+        result = get_llm().with_structured_output(
             LeadAnalysis
         ).invoke(
             ANALYST_PROMPT.format(
@@ -361,8 +386,10 @@ def analyst_node(state):
             )
         )
 
+    except ConfigError:
+        raise
     except Exception as e:
-        print(f"Analysis error for {company}: {e}")
+        logger.error(f"Analysis error for {company}: {redact(e)}")
 
         result = LeadAnalysis(
             company_name=company,
@@ -418,7 +445,7 @@ def contact_researcher_node(state):
         context = "No reliable public contact information was found."
 
     try:
-        result = llm.with_structured_output(
+        result = get_llm().with_structured_output(
             ContactResearch
         ).invoke(
             CONTACT_RESEARCHER_PROMPT.format(
@@ -434,8 +461,10 @@ def contact_researcher_node(state):
             )
         )
 
+    except ConfigError:
+        raise
     except Exception as e:
-        print(f"Contact research error for {company}: {e}")
+        logger.error(f"Contact research error for {company}: {redact(e)}")
 
         result = ContactResearch(
             rationale="No verified contact was found.",
@@ -459,12 +488,12 @@ def contact_researcher_node(state):
         if hunter.get("title") and not contact.get("title"):
             contact["title"] = hunter["title"]
 
-        print(
+        logger.info(
             f"Hunter: enriched contact for {company} "
             f"({hunter.get('contact_email') or 'no email'})"
         )
     else:
-        print(f"Hunter: no enrichment available for {company}")
+        logger.info(f"Hunter: no enrichment available for {company}")
 
     return {
         "contact": contact
@@ -473,7 +502,10 @@ def contact_researcher_node(state):
 
 def copywriter_node(state):
     """Generate or revise the personalized outbound email."""
-    print(f"Copywriter Agent: Drafting email for {state.get('target_company', 'Unknown')}...")
+    logger.info(
+        f"Copywriter Agent: Drafting email for "
+        f"{state.get('target_company', 'Unknown')}..."
+    )
     
     existing_draft = state.get("draft_email") or {}
     feedback = state.get("human_feedback", "").strip()
@@ -487,7 +519,7 @@ def copywriter_node(state):
     feedback_text = feedback if feedback else "No feedback. Write the initial draft."
 
     try:
-        result = llm.with_structured_output(
+        result = get_llm().with_structured_output(
             EmailDraft
         ).invoke(
             COPYWRITER_PROMPT.format(
@@ -504,8 +536,10 @@ def copywriter_node(state):
             )
         )
 
+    except ConfigError:
+        raise
     except Exception as e:
-        print(f"Copywriter error: {e}")
+        logger.error(f"Copywriter error: {redact(e)}")
         analysis = state.get("analysis") or {}
         signal = analysis.get("signal", "a recent operational development")
 
@@ -528,7 +562,9 @@ def copywriter_node(state):
 
 def crm_node(state, db_path=None):
     """Persist an approved lead to the local SQLite CRM (organizations + people)."""
-    print(f"CRM Agent: Saving {state.get('target_company')} to database...")
+    logger.info(
+        f"CRM Agent: Saving {state.get('target_company')} to database..."
+    )
 
     analysis = state.get("analysis") or {}
     company_name = analysis.get("company_name") or state.get("target_company") or "Unknown"
@@ -575,7 +611,7 @@ def crm_node(state, db_path=None):
 
     except Exception as e:
         conn.rollback()
-        print(f"CRM error: {e}")
+        logger.error(f"CRM error: {redact(e)}")
         return {"final_status": f"CRM save failed: {e}"}
 
     finally:

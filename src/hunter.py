@@ -4,7 +4,11 @@ import os
 
 import requests
 
+from logging_config import get_logger, redact
+
 HUNTER_ENDPOINT = "https://api.hunter.io/v2/domain-search"
+
+logger = get_logger(__name__)
 
 
 def enrich_email(domain, api_key=None):
@@ -22,7 +26,14 @@ def enrich_email(domain, api_key=None):
         response.raise_for_status()
         data = response.json()
     except Exception as e:
-        print(f"Hunter enrichment failed for '{domain}': {e}")
+        logger.warning(
+            "Hunter enrichment failed",
+            extra={
+                "event": "hunter.enrichment_failed",
+                "domain": domain,
+                "error": redact(e),
+            },
+        )
         return None
 
     emails = (data.get("data") or {}).get("emails") or []
