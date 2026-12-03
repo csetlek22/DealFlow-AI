@@ -1,29 +1,28 @@
 # DealFlow AI
 
-DealFlow AI is a B2B lead-sourcing and outreach application. It discovers
-companies that match a target customer profile, filters out companies already
-in your CRM, qualifies the remaining candidates, researches each
-qualified company, finds a relevant decision maker, and drafts a personalized
-outreach email. A human reviews and approves every lead before anything is
-written to the CRM or sent by email.
+DealFlow AI is a local-first AI customer-discovery and outreach copilot for B2B
+prospecting. It discovers companies that match a target customer profile,
+qualifies them against evidence, finds a relevant decision maker, and drafts a
+personalized outreach email or LinkedIn message. A human reviews and approves
+every lead before anything is written to the CRM or sent.
 
-> **Direction:** the CRM system of record is migrating from Notion to a
-> local-first SQLite database (`dealflow.db`); Notion becomes an optional
-> read-only import source. See ADR-002 and `docs/architecture/DATA_MODEL.md`.
+The application has two cooperating surfaces:
 
-## Overview
+- A **legacy batch pipeline** (`src/app.py`) that runs discovery → qualification
+  → research → contact research → email draft, pausing at a human-approval gate.
+- A **local-first workflow** (`src/pages/`) covering Ideas, Prospects, the
+  Outreach Queue, Conversations, Validation Insights, and Settings.
 
-Manual B2B prospecting is slow: finding companies, checking whether you already
-know them, verifying growth signals, identifying the right contact, and writing
-a tailored first-touch email are all separate, tedious steps. DealFlow AI
-automates these steps as a pipeline of AI agents, while keeping a human in the
-loop for the final decision.
+> **Local-first:** the CRM system of record is a local SQLite database
+> (`dealflow.db`). Notion is an optional, one-time read-only import source, not a
+> runtime dependency. See ADR-002.
 
-The workflow is web-grounded: every company, contact, and signal is derived
-from live search results rather than the model's training data. This reduces
-hallucination by making the agents cite evidence they actually saw.
+> **Manual LinkedIn boundary:** DealFlow AI never automates LinkedIn. There is
+> no scraping, browser automation, unofficial API, or session sharing. A
+> user-initiated static export can be imported, but that is **not** a live sync.
+> See ADR-001.
 
-## Key Features
+## What it does
 
 - **Company discovery** via the Tavily search API (with DuckDuckGo fallback).
 - **CRM duplicate filtering** so already-known companies are not proposed again.
@@ -32,252 +31,205 @@ hallucination by making the agents cite evidence they actually saw.
 - **Contact research** to identify a relevant decision maker from public sources.
 - **Hunter.io email enrichment** as an additional verified-email provider.
 - **Personalized outreach generation** with an editable draft and natural-language rewrite.
-- **Human approval** gate before any CRM write or email send.
-- **Local CRM (SQLite)** for saving qualified leads.
-- **Gmail/SMTP sending** for the approved email.
-- **LangGraph state machine** with SQLite checkpointing for per-company runs.
-- **Streamlit UI** with light and dark theme support.
+- **Manual outreach tracking** — ideas, prospects, invitations, acceptance, and conversations.
+- **Conversation copilot** that extracts evidence and drafts one follow-up question.
+- **Human approval** before any CRM write or email send.
 
-## End-to-End Pipeline
+## Design principles
 
-```text
-Discovery
-   ↓
-CRM Duplicate Filtering
-   ↓
-AI Qualification
-   ↓
-Company Research
-   ↓
-Contact Research
-   ↓
-Hunter Enrichment
-   ↓
-AI Outreach Generation
-   ↓
-Human Approval
-   ↓
-CRM / Email
-```
+- **Local-first.** Application data lives in `dealflow.db` on your machine.
+- **Human in the loop.** The app never acts on a lead automatically. The legacy
+  graph interrupts before the human-approval stage; conversation copilot drafts
+  are display-only. CRM writes and email sends happen only when you explicitly
+  click the button after approval.
+- **No LinkedIn automation.** The boundary is architectural, not advisory
+  (ADR-001).
+- **Honest provenance.** Contact data comes from user entry, permitted
+  enrichment, or the user's own export. AI-authored content is labelled as such
+  and is never presented as a customer statement.
+- **Strict layering:** UI → services → domain → agents → integrations → storage.
+  Domain rules (acceptance gate, state transitions, evidence integrity) are
+  plain, deterministic Python; the LLM drafts text and parses evidence but does
+  not decide permissions or transitions.
+- **Fail loudly, never falsely.** Missing credentials produce actionable
+  configuration errors and never a false success or partial write.
 
-1. **Discovery** — The master agent runs web searches for the target profile and extracts a broad list of candidate companies.
-2. **CRM Duplicate Filtering** — The CRM is queried first, and any candidate that matches an existing CRM company is excluded before qualification.
-3. **AI Qualification** — DeepSeek selects the 5–10 candidates that best match the target profile.
-4. **Company Research** — Each qualified company is researched with multiple queries (profile, news, hiring, leadership, operations).
-5. **Contact Research** — A relevant decision maker is identified from public evidence.
-6. **Hunter Enrichment** — Hunter.io is queried for a verified email when a company domain is known.
-7. **AI Outreach Generation** — A personalized first-touch email is drafted.
-8. **Human Approval** — The run pauses for human review.
-9. **CRM / Email** — Only after explicit approval is the lead saved to the CRM and/or the email sent.
-
-## Architecture
-
-The project is a small set of focused modules orchestrated by a LangGraph state
-machine.
-
-| Module | Responsibility |
-| --- | --- |
-| `src/app.py` | Streamlit UI: input, approval, CRM/email actions, rewrite. |
-| `src/orchestrator.py` | LangGraph pipeline, discovery/qualification, CRM dedup, CRM writes. |
-| `src/research.py` | Search providers (Tavily/DDGS), query building, result formatting. |
-| `src/hunter.py` | Hunter.io domain email enrichment. |
-| `src/prompts.py` | Prompt templates for each agent stage. |
-| `src/schemas.py` | Pydantic models for structured LLM output. |
-| `src/email_service.py` | SMTP sending via Gmail. |
-
-```mermaid
-flowchart TD
-    A[Tavily Discovery] --> B[CRM Duplicate Filtering]
-    B --> C[DeepSeek Qualification]
-    C --> D[Researcher: Company Research]
-    D --> E[Analyst: Fit Scoring]
-    E -->|fit_score >= 6| F[Contact Researcher + Hunter Enrichment]
-    E -->|fit_score < 6| X[Rejected]
-    F --> G[Copywriter: Email Draft]
-    G --> H[Human Approval]
-    H -->|Approve| I[CRM / Email]
-    H -->|Feedback| G
-```
-
-## Qualification
-
-Each qualified candidate is scored by the Analyst on four dimensions, which sum
-to a `fit_score` from 0 to 10:
-
-| Dimension | Range |
-| --- | --- |
-| ICP fit | 0–3 |
-| Business need | 0–3 |
-| Recency | 0–2 |
-| Signal strength | 0–2 |
-
-A company with a `fit_score` of **6 or higher** is considered qualified and
-proceeds to contact research and outreach drafting. Companies below the
-threshold are set aside in the "Lower-Fit Leads" section of the UI. The
-threshold is the `QUALIFIED_SCORE` constant in `src/orchestrator.py`.
-
-## Human-in-the-Loop Safety
-
-DealFlow AI never acts on a lead automatically:
-
-- Discovered and qualified companies are **not** automatically added to the CRM.
-- Emails are **not** sent automatically.
-- The graph interrupts before the human-approval stage.
-- You review the draft, edit it, or request a **Rewrite** with natural-language feedback.
-- CRM writes and email sends happen **only** when you explicitly click the corresponding button after approval.
-
-## Duplicate Prevention
-
-Before qualification, the app reads the CRM and excludes companies that are
-already present:
-
-- **Name matching** — company names are normalized (lowercased, punctuation stripped, whitespace collapsed) and compared.
-- **Domain matching** — a candidate's website domain is compared against domains extracted from the CRM (from domain-shaped company names and stored contact emails).
-- **Pagination** — the CRM is read in pages so the full database is covered.
-- **Final safety check** — the qualified result is filtered again against the CRM list.
-
-If the CRM cannot be queried, the batch is skipped (the app returns no results
-rather than proposing duplicate companies).
-
-## Technology Stack
+## Requirements
 
 - Python 3.10+
-- Streamlit
-- LangGraph (`langgraph-checkpoint-sqlite`)
-- DeepSeek (via `langchain-openai`'s OpenAI-compatible client)
-- Tavily Search API
-- Notion API (`notion-client`, optional — read-only migration only)
-- Hunter.io
-- SMTP / Gmail
-- SQLite (system of record + LangGraph checkpointing)
-- Pydantic
+- A DeepSeek API key for AI features
+- Optional: Tavily, Hunter.io, and Gmail SMTP credentials
 
-## Project Structure
-
-```text
-Lead-Getter/
-├── src/
-│   ├── app.py
-│   ├── orchestrator.py
-│   ├── research.py
-│   ├── hunter.py
-│   ├── prompts.py
-│   ├── schemas.py
-│   └── email_service.py
-├── tests/
-│   ├── test_notion_dedup.py
-│   └── test_rewrite_sync.py
-├── .env_example
-├── .gitignore
-├── .python-version
-├── LICENSE
-├── pyproject.toml
-├── requirements.txt
-├── README.md
-└── uv.lock
-```
-
-## Installation
-
-Requires Python 3.10 or newer.
-
-```bash
-python --version
-```
-
-Clone the repository and create a virtual environment. Both `uv` and `pip` are
-supported.
-
-Using `uv`:
-
-```bash
-uv venv
-source .venv/bin/activate      # Windows: .venv\Scripts\activate
-uv pip install -r requirements.txt
-```
-
-Using `pip`:
+## Setup
 
 ```bash
 python -m venv .venv
-source .venv/bin/activate      # Windows: .venv\Scripts\activate
-pip install -r requirements.txt
+# Windows: .venv\Scripts\activate
+# macOS/Linux: source .venv/bin/activate
+
+pip install -e ".[dev]"
 ```
 
-## Configuration
+Copy `.env_example` to `.env` and fill in the values you need. The file lists
+only the variable names; never commit real credentials.
 
-Copy the template and fill in your credentials:
+### Environment variables
 
-```bash
-cp .env_example .env
-```
+| Variable | Required | Purpose |
+| --- | --- | --- |
+| `DEEPSEEK_API_KEY` | Yes, for AI features | DeepSeek chat model (OpenAI-compatible endpoint) |
+| `DEEPSEEK_MODEL` | No | Override the model name (default `deepseek-chat`) |
+| `DEEPSEEK_BASE_URL` | No | Override the API base URL (default `https://api.deepseek.com`) |
+| `TAVILY_API_KEY` | No | Web search; DuckDuckGo is used as a fallback |
+| `HUNTER_API_KEY` | No | Verified-email enrichment |
+| `SENDER_EMAIL` | Only to send email | Gmail sender address (`sender_email` alias accepted) |
+| `SENDER_PASSWORD` | Only to send email | Gmail app password (`sender_password` alias accepted) |
+| `NOTION_TOKEN` | No | One-time Notion → SQLite import only |
+| `NOTION_DATABASE_ID` | No | One-time Notion → SQLite import only |
 
-Required variables (Notion values are optional and used only for the one-time
-read-only migration):
+Without its key, an integration logs a clear warning and is skipped rather than
+failing mid-run or reporting success. Without `DEEPSEEK_API_KEY`, AI features
+raise an actionable `ConfigError` naming the missing variable. Secrets are
+never written to logs; structured logging redacts known secret values.
 
-```env
-DEEPSEEK_API_KEY=your_key_here
-TAVILY_API_KEY=your_key_here
-HUNTER_API_KEY=your_key_here
-# Optional — only needed for the one-time Notion → SQLite import
-NOTION_TOKEN=your_token_here
-NOTION_DATABASE_ID=your_database_id_here
-sender_email=your_gmail_address@gmail.com
-sender_password=your_16_character_app_password
-```
-
-| Variable | Purpose |
-| --- | --- |
-| `DEEPSEEK_API_KEY` | DeepSeek API key for reasoning, qualification, and drafting. |
-| `TAVILY_API_KEY` | Tavily search API key for web discovery and research. |
-| `HUNTER_API_KEY` | Hunter.io key for verified email enrichment (optional, degrades gracefully). |
-| `NOTION_TOKEN` | Notion integration token (optional; only for the one-time read-only import). |
-| `NOTION_DATABASE_ID` | The Notion database to import from (optional). |
-| `sender_email` / `sender_password` | Gmail address and app password for SMTP sending. |
-
-The email sender also accepts the uppercase aliases `SENDER_EMAIL` and
-`SENDER_PASSWORD`.
-
-## Running the Application
+## Running the app
 
 ```bash
 streamlit run src/app.py
 ```
 
-Enter a target customer profile, click **Start Batch Sourcing**, review the
-qualified leads, and then approve, save, send, or rewrite each one.
+Streamlit serves the legacy pipeline page and auto-discovers the multipage
+workflow under `src/pages/`. Two SQLite files are created at the repository
+root:
+
+1. **`dealflow.db`** — the application system of record (ideas, organizations,
+   people, prospects, outreach, conversations, evidence, tasks, audit). Schema in
+   `docs/architecture/DATA_MODEL.md`.
+2. **`state.db`** — LangGraph checkpoints for the legacy discovery graph.
+
+The two databases are intentionally separate. To reset local state, stop the
+app and delete the file(s) you want to rebuild.
+
+## Manual workflow
+
+1. **Ideas / Playbooks** — define what you are selling and who you target.
+2. **Prospects** — review organizations and people, deduplicated against the CRM.
+3. **Outreach Queue** — generate and copy invitation notes, then record
+   "invitation sent". LinkedIn actions stay manual.
+4. **Acceptance gate** — post-acceptance messaging unlocks only when a
+   personalized invitation was recorded as sent, its note is non-empty,
+   acceptance was manually verified (who, when, method), and the contact is not
+   blocked/opted-out/disconnected/archived. A reply alone is not acceptance.
+5. **Conversations** — record inbound/outbound messages manually, run the
+   copilot to extract evidence and draft one follow-up question. AI-written and
+   AI-extracted content is clearly labelled.
+6. **Validation Insights** — review evidence and outreach metrics.
+
+The legacy pipeline follows the same principle: it reaches `Human_Approval`,
+then CRM save and email send are separate, explicit human actions.
+
+## Duplicate prevention
+
+Before qualification, the app reads the CRM (`dealflow.db`) and excludes
+companies already present:
+
+- **Name matching** — names are normalized (lowercased, punctuation stripped,
+  whitespace collapsed) and compared.
+- **Domain matching** — a candidate's website domain is compared against domains
+  stored in the CRM.
+- **Final safety check** — the qualified result is filtered again against the
+  CRM.
+
+If the CRM cannot be queried, the batch is skipped (no results rather than
+duplicate proposals).
+
+## Project structure
+
+```text
+Lead-Getter/
+├── src/
+│   ├── app.py                  # Streamlit entry point; legacy pipeline page
+│   ├── pages/                  # Native Streamlit multipage wrappers
+│   ├── ui/                     # Thin page logic (calls services only)
+│   ├── services/               # Use-cases: outreach, connection, conversation, evidence, metrics
+│   ├── domain/                 # Pure rules: state machine, evidence, dedup, scoring
+│   ├── agents/                 # LLM drafting/parsing (conversation copilot)
+│   ├── integrations/           # Network boundaries (search, enrichment, LinkedIn export)
+│   ├── storage/                # SQLite connection, forward-only migrations, repositories
+│   ├── orchestrator.py         # Legacy LangGraph discovery → email pipeline
+│   ├── research.py             # Tavily / DDGS search
+│   ├── hunter.py               # Hunter.io enrichment
+│   ├── email_service.py        # Legacy Gmail SMTP send
+│   ├── config.py               # Environment and model-provider factory
+│   ├── logging_config.py       # Structured JSON logging + secret redaction
+│   ├── prompts.py
+│   └── schemas.py              # Pydantic boundary models
+├── tests/
+│   ├── regression/             # Hermetic legacy-pipeline regression tests
+│   └── ...                     # Domain, service, UI, and migration tests
+├── docs/
+│   ├── architecture/           # ARCHITECTURE.md, DATA_MODEL.md, MIGRATIONS.md
+│   ├── specs/                  # Acceptance criteria, tickets, state machine, copilot, evidence
+│   └── adr/                    # 0001 LinkedIn manual boundary, 0002 local-first SQLite
+├── .env_example
+├── pyproject.toml
+└── README.md
+```
+
+## Technology stack
+
+- Python 3.10+
+- Streamlit
+- LangGraph (`langgraph-checkpoint-sqlite`)
+- DeepSeek (via `langchain-openai`'s OpenAI-compatible client)
+- Tavily Search API (DuckDuckGo fallback)
+- Hunter.io
+- SMTP / Gmail
+- SQLite (system of record + separate LangGraph checkpoints)
+- Pydantic
+- pytest
 
 ## Testing
 
 ```bash
-python -m compileall src tests
 pytest
+# or
+python -m pytest -q
 ```
 
-The regression tests cover:
+The suite is hermetic: external services are mocked and no network, credentials,
+or real SMTP are used.
 
-- **CRM duplicate filtering** — the notion-client v3 `data_sources.query` read path, fail-safe behavior, and exclusion of existing companies.
-- **Rewrite synchronization** — that the rewritten draft is shown in the UI and used by subsequent CRM/email actions.
+- `tests/regression/` pins the legacy discovery → qualification → research →
+  contact → email flow. It drives the real LangGraph workflow and the real
+  Streamlit approval UI with a fake model, fake search, fake Hunter, and fake
+  SMTP, and asserts that email send and CRM persistence are gated behind human
+  approval.
+- Domain rules are unit-tested directly; services are tested against in-memory
+  SQLite; UI pages are smoke-tested with Streamlit's `AppTest`.
+- Missing-credential behavior, structured logging, and secret redaction have
+  dedicated tests.
 
-Tests are hermetic: the Notion test injects dummy credentials and fakes the
-Notion client and LLM, so no `.env` or live credentials are required.
+## Documentation
 
-## Security and Privacy
+- `docs/architecture/ARCHITECTURE.md` — layering, boundaries, provider config.
+- `docs/architecture/DATA_MODEL.md` — SQLite schema and entity relationships.
+- `docs/architecture/MIGRATIONS.md` — forward-only migration workflow.
+- `docs/specs/ACCEPTANCE_CRITERIA.md` — mandatory behaviors and scenarios.
+- `docs/specs/IMPLEMENTATION_TICKETS.md` — delivery tickets and definitions of done.
+- `docs/specs/CONNECTION_STATE_MACHINE.md` — prospect states and transitions.
+- `docs/specs/CONVERSATION_COPILOT.md` — evidence extraction and drafting rules.
+- `docs/specs/EVIDENCE_MODEL.md` — evidence classes, provenance, and confidence.
+- `docs/adr/0001-linkedin-manual-boundary.md` — why LinkedIn stays manual.
+- `docs/adr/0002-local-first-sqlite.md` — why SQLite is the system of record.
+- `GLOSSARY.md` — shared domain vocabulary.
 
-- Secrets belong in `.env`, which is excluded from Git via `.gitignore`.
-- The SQLite checkpoint database (`state.db*`) is also excluded from Git.
-- CRM and contact data is not intended to be committed to the repository.
-- Emails are sent only after explicit human approval.
+## Limitations and safety notes
 
-## Limitations / Considerations
-
-- Requires valid DeepSeek and Tavily credentials; Hunter and Gmail are needed for enrichment and sending. Notion is optional (migration only).
-- External API availability, quotas, and rate limits can affect throughput.
-- LLM output is non-deterministic and can vary between runs.
-- Search result quality influences discovery and qualification accuracy.
-- Qualification quality depends on the evidence available for a given company.
-- Verified contact emails are often unavailable and are left empty rather than guessed.
-
-## License
-
-This project is licensed under the MIT License. See [LICENSE](LICENSE).
+- Research is web-grounded, but AI output can still be wrong; verify names,
+  titles, emails, and claims before outreach.
+- Email sending uses SMTP/Gmail and requires sender credentials.
+- There is no live LinkedIn synchronization. The only permitted LinkedIn data
+  path is a user-initiated export/import.
+- The legacy pipeline writes LangGraph checkpoints to `state.db`; all new
+  application data belongs in `dealflow.db`.

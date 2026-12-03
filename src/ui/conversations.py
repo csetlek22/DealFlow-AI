@@ -43,7 +43,13 @@ def _clear_token(pid, direction):
 
 
 def _render_event(event):
-    who = "You" if event["authored_by"] == "user" else "AI"
+    # Authorship is shown only for outbound messages: anything we sent is either
+    # human-written ("You") or AI-drafted ("AI"). Inbound messages come from the
+    # contact, regardless of which human recorded them.
+    if event["direction"] == "outbound":
+        who = "AI" if event["authored_by"] == "ai" else "You"
+    else:
+        who = "Contact"
     arrow = "→" if event["direction"] == "outbound" else "←"
     st.markdown(
         f"**{arrow} {who}** · `{event['source']}` · {event['created_at']}"
@@ -163,7 +169,7 @@ def _render_copilot(conn, item):
         if esc.get("customer_statement"):
             st.caption(f"Customer statement: {esc['customer_statement']}")
 
-    st.markdown("**Extracted evidence**")
+    st.markdown("**Extracted evidence** · AI-extracted claims")
     evidence = result.get("evidence") or []
     if not evidence:
         st.caption("No evidence extracted.")
@@ -181,7 +187,7 @@ def _render_copilot(conn, item):
 
     draft = result.get("draft")
     if draft:
-        st.markdown("**Draft follow-up question**")
+        st.markdown("**Draft follow-up question** · AI-generated")
         if result.get("draft_fallback"):
             st.caption("Fallback question used (low confidence).")
         st.code(draft)

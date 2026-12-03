@@ -5,7 +5,11 @@ from urllib.parse import urlsplit, urlunsplit
 import requests
 from ddgs import DDGS
 
+from logging_config import get_logger, redact
+
 TAVILY_ENDPOINT = "https://api.tavily.com/search"
+
+logger = get_logger(__name__)
 
 
 def _clean_url(url: str) -> str:
@@ -60,7 +64,14 @@ def _tavily_search(query: str, max_results: int = 5) -> list[dict]:
         response.raise_for_status()
         data = response.json()
     except Exception as e:
-        print(f"Tavily search failed for '{query}': {e}")
+        logger.warning(
+            "Tavily search failed",
+            extra={
+                "event": "research.tavily_failed",
+                "query": query,
+                "error": redact(e),
+            },
+        )
         return []
 
     results = []
@@ -125,7 +136,14 @@ def _ddgs_search_queries(
                                 seen.add(key)
                                 results.append(result)
             except Exception as e:
-                print(f"Web search failed for '{query}': {e}")
+                logger.warning(
+                    "Web search failed",
+                    extra={
+                        "event": "research.web_failed",
+                        "query": query,
+                        "error": redact(e),
+                    },
+                )
 
             time.sleep(1)
 
@@ -142,7 +160,14 @@ def _ddgs_search_queries(
                                     seen.add(key)
                                     results.append(result)
                 except Exception as e:
-                    print(f"News search failed for '{query}': {e}")
+                    logger.warning(
+                        "News search failed",
+                        extra={
+                            "event": "research.news_failed",
+                            "query": query,
+                            "error": redact(e),
+                        },
+                    )
 
                 time.sleep(2)
 

@@ -10,10 +10,9 @@ real ``orchestrator`` module with a temporary SQLite database and fake LLM/searc
 functions.
 """
 
-import io
+import logging
 import os
 import sys
-from contextlib import redirect_stdout
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -60,7 +59,7 @@ def test_get_existing_crm_companies_uses_sqlite(tmp_path):
     assert domains == {"acme.com", "globex.com"}, domains
 
 
-def test_generate_leads_fail_safe_on_crm_error():
+def test_generate_leads_fail_safe_on_crm_error(caplog):
     original = o.get_existing_crm_companies
 
     def boom(db_path=None):
@@ -68,16 +67,14 @@ def test_generate_leads_fail_safe_on_crm_error():
 
     o.get_existing_crm_companies = boom
 
-    buf = io.StringIO()
-
     try:
-        with redirect_stdout(buf):
+        with caplog.at_level(logging.ERROR, logger="orchestrator"):
             result = o.generate_leads("some profile")
     finally:
         o.get_existing_crm_companies = original
 
     assert result == [], result
-    log = buf.getvalue()
+    log = caplog.text
     assert "CRM lookup failed" in log, log
     assert "RuntimeError" in log, log
     assert "sqlite3.OperationalError" in log, log
