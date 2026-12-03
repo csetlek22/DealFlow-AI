@@ -12,6 +12,22 @@ def find_by_dedup_key(conn, dedup_key):
     ).fetchone()
 
 
+def find_dnc_by_email(conn, email):
+    """Return people with this email who are flagged Do Not Contact.
+
+    Email is only an identity *hint* (never authoritative), so callers use this
+    solely to honor an existing DNC flag — they must not merge on it.
+    """
+    email = (email or "").strip().lower()
+    if not email:
+        return []
+    return conn.execute(
+        "SELECT id, name, email FROM people "
+        "WHERE do_not_contact = 1 AND lower(email) = ?",
+        (email,),
+    ).fetchall()
+
+
 def get_person(conn, person_id):
     """Return a person row, or ``None``."""
     return conn.execute(

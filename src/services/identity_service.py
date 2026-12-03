@@ -191,14 +191,20 @@ def attach_person_to_idea(
     person_id,
     state="DISCOVERED",
     actor="user",
+    existing_connection=False,
 ):
     """Attach a person to an idea as a prospect (idempotent).
 
+    When ``existing_connection`` is true the person is already connected on
+    LinkedIn, so a fresh invitation must not be queued: the prospect is routed
+    to ``REVIEW_REQUIRED`` with reason ``existing_connection`` instead (T8).
+
     Raises ``ConcurrentOutreachViolation`` when the person already has an active
     (non-terminal) outreach in another idea (I6). Returns
-    ``{"id", "state", "created"}``.
+    ``{"id", "state", "created", "review_required", "review_reason"}``.
     """
     assert_attachable_state(state)
+    effective_state = "REVIEW_REQUIRED" if existing_connection else state
     if ideas_repo.get_idea(conn, idea_id) is None:
         raise ValueError(f"Idea not found: {idea_id}")
     person = people_repo.get_person(conn, person_id)
@@ -215,7 +221,7 @@ def attach_person_to_idea(
             f"{person['organization_id']}, not {organization_id}."
         )
 
-    if state in ACTIVE_OUTREACH_STATES:
+    if effective_state in ACTIVE_OUTREACH_STATES:
         dnc_guard.assert_person_not_dnc(conn, person_id, action="activate outreach")
         existing = prospects_repo.find_active_outreach_for_person(
             conn, person_id, exclude_idea_id=idea_id
@@ -232,18 +238,43 @@ def attach_person_to_idea(
             idea_id=idea_id,
             organization_id=organization_id,
             person_id=person_id,
-            state=state,
+            state=effective_state,
         )
+        if existing_connection:
+            prospects_repo.route_to_review(
+                conn, result["id"], reason="existing_connection"
+            )
+            audit_repo.write_audit(
+                conn,
+                entity_type="prospect",
+                entity_id=result["id"],
+                action="prospect_review_routed",
+                actor=actor,
+                metadata={
+                    "idea_id": idea_id,
+                    "person_id": person_id,
+                    "reason": "existing_connection",
+                },
+            )
         audit_repo.write_audit(
             conn,
             entity_type="prospect",
             entity_id=result["id"],
             action="prospect_created" if result["created"] else "prospect_attached",
             actor=actor,
-            metadata={"idea_id": idea_id, "person_id": person_id, "state": state},
+            metadata={
+                "idea_id": idea_id,
+                "person_id": person_id,
+                "state": effective_state,
+            },
         )
         conn.commit()
-        return result
+        return {
+            **result,
+            "state": effective_state,
+            "review_required": bool(existing_connection),
+            "review_reason": "existing_connection" if existing_connection else None,
+        }
     except sqlite3.IntegrityError as exc:
         conn.rollback()
         if str(exc).strip() == _ACTIVE_OUTREACH_VIOLATION_MSG:
