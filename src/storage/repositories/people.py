@@ -128,3 +128,26 @@ def upsert_person(
         ),
     )
     return person_id, True
+
+
+def list_by_organization(conn, organization_id):
+    """Return people belonging to an organization (identity fields only)."""
+    return conn.execute(
+        "SELECT id, name, linkedin_url FROM people WHERE organization_id = ?",
+        (organization_id,),
+    ).fetchall()
+
+
+def move_to_organization(conn, person_id, *, organization_id, dedup_key, now=None):
+    """Reassign a person to another organization and refresh its dedup key.
+
+    Used by dedup-review resolution when merging a duplicate organization into a
+    canonical one. Callers are responsible for keeping the operation inside a
+    transaction.
+    """
+    ts = now or now_iso()
+    conn.execute(
+        "UPDATE people SET organization_id = ?, dedup_key = ?, updated_at = ? "
+        "WHERE id = ?",
+        (organization_id, dedup_key, ts, person_id),
+    )

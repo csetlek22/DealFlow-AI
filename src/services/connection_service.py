@@ -30,25 +30,20 @@ from domain.connection_state import (
     REVIEW_REQUIRED,
     TERMINAL_STATES,
     DNC_REASON_OPTED_OUT,
-    ConcurrentOutreachViolation,
     GateViolation,
     InvalidTransition,
-    UnresolvedReviewError,
     assert_transition_allowed,
     can_enter_post_acceptance,
 )
 from services import dnc as dnc_guard
+from services import guards
 from storage.ids import now_iso
 from storage.repositories import audit as audit_repo
 from storage.repositories import conversation_events as conversation_events_repo
-from storage.repositories import dedup_reviews as dedup_reviews_repo
 from storage.repositories import ideas as ideas_repo
 from storage.repositories import outreach as outreach_repo
 from storage.repositories import people as people_repo
 from storage.repositories import prospects as prospects_repo
-
-# The exact message SQLite emits for the partial unique index that backs I6.
-_ACTIVE_OUTREACH_VIOLATION_MSG = "UNIQUE constraint failed: prospects.person_id"
 
 # The review reason recorded when acceptance is attempted without a documented
 # personalized invitation (routes the contact to REVIEW_REQUIRED).
@@ -57,20 +52,8 @@ _REVIEW_REASON_ACCEPTANCE_WITHOUT_INVITE = "acceptance_without_invitation"
 
 # --- helpers ---
 
-def _get_prospect(conn, prospect_id):
-    prospect = prospects_repo.get_prospect(conn, prospect_id)
-    if prospect is None:
-        raise ValueError(f"Prospect not found: {prospect_id}")
-    return prospect
-
-
-def _assert_no_unresolved_review(conn, prospect):
-    """Raise ``UnresolvedReviewError`` if the prospect's org has a pending review."""
-    if dedup_reviews_repo.has_pending_review(conn, prospect["organization_id"]):
-        raise UnresolvedReviewError(
-            f"Organization {prospect['organization_id']} has an unresolved "
-            "deduplication review; this action is blocked."
-        )
+_get_prospect = guards.get_prospect
+_assert_no_unresolved_review = guards.assert_no_unresolved_review
 
 
 def _idea_archived(conn, idea_id):
@@ -98,11 +81,7 @@ def _transition(conn, prospect, to_state, *, actor, action, metadata=None):
         return prospects_repo.get_prospect(conn, prospect["id"])
     except sqlite3.IntegrityError as exc:
         conn.rollback()
-        if str(exc).strip() == _ACTIVE_OUTREACH_VIOLATION_MSG:
-            raise ConcurrentOutreachViolation(
-                f"Person {prospect['person_id']} already has active outreach "
-                "in another idea."
-            ) from exc
+        guards.raise_concurrent_outreach_if_duplicate(exc, prospect["person_id"])
         raise
     except Exception:
         conn.rollback()

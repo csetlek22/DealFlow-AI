@@ -58,7 +58,7 @@ def test_apply_migrations_creates_schema_and_tables(tmp_path):
     conn = open_connection(tmp_path / "dealflow.db")
     try:
         applied = apply_migrations(conn, REAL_MIGRATIONS)
-        assert applied == [1, 2, 3, 4, 5, 6], applied
+        assert applied == [1, 2, 3, 4, 5, 6, 7], applied
         assert _table_names(conn) == APP_TABLES | {"schema_migrations"}
         versions = [
             row["version"]
@@ -66,7 +66,7 @@ def test_apply_migrations_creates_schema_and_tables(tmp_path):
                 "SELECT version FROM schema_migrations ORDER BY version"
             )
         ]
-        assert versions == [1, 2, 3, 4, 5, 6]
+        assert versions == [1, 2, 3, 4, 5, 6, 7]
     finally:
         conn.close()
 
@@ -165,6 +165,44 @@ def test_migration_0006_adds_evidence_category(tmp_path):
         conn.close()
 
 
+def test_migration_0007_makes_audit_events_append_only(tmp_path):
+    conn = open_connection(tmp_path / "dealflow.db")
+    try:
+        apply_migrations(conn, REAL_MIGRATIONS)
+        conn.execute(
+            "INSERT INTO audit_events "
+            "(id, entity_type, entity_id, action, actor, metadata, created_at) "
+            "VALUES ('a1', 'idea', 'i1', 'idea_created', 'user', '{}', "
+            "'2024-01-01T00:00:00Z')"
+        )
+        conn.commit()
+
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "UPDATE audit_events SET action = 'tampered' WHERE id = 'a1'"
+            )
+        conn.rollback()
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("DELETE FROM audit_events WHERE id = 'a1'")
+        conn.rollback()
+
+        # Inserts remain allowed (append-only), and the original row is intact.
+        conn.execute(
+            "INSERT INTO audit_events "
+            "(id, entity_type, entity_id, action, actor, metadata, created_at) "
+            "VALUES ('a2', 'idea', 'i1', 'idea_matched', 'user', '{}', "
+            "'2024-01-02T00:00:00Z')"
+        )
+        conn.commit()
+        rows = conn.execute(
+            "SELECT id, action FROM audit_events ORDER BY id"
+        ).fetchall()
+        assert [row["id"] for row in rows] == ["a1", "a2"]
+        assert rows[0]["action"] == "idea_created"
+    finally:
+        conn.close()
+
+
 def test_migration_0006_preserves_existing_evidence_as_null(tmp_path):
     d = tmp_path / "migrations"
     d.mkdir()
@@ -210,12 +248,12 @@ def test_migration_0006_preserves_existing_evidence_as_null(tmp_path):
 def test_apply_migrations_is_idempotent(tmp_path):
     conn = open_connection(tmp_path / "dealflow.db")
     try:
-        assert apply_migrations(conn, REAL_MIGRATIONS) == [1, 2, 3, 4, 5, 6]
+        assert apply_migrations(conn, REAL_MIGRATIONS) == [1, 2, 3, 4, 5, 6, 7]
         assert apply_migrations(conn, REAL_MIGRATIONS) == []
         count = conn.execute(
             "SELECT COUNT(*) FROM schema_migrations"
         ).fetchone()[0]
-        assert count == 6
+        assert count == 7
     finally:
         conn.close()
 
@@ -288,6 +326,24 @@ def test_split_statements_ignores_semicolons_in_block_comment():
     assert "CREATE TABLE b (y INTEGER)" in statements[1]
 
 
+def test_split_statements_keeps_trigger_body_together():
+    sql = (
+        "-- append-only trigger\n"
+        "CREATE TRIGGER audit_events_no_update\n"
+        "BEFORE UPDATE ON audit_events\n"
+        "BEGIN\n"
+        "  SELECT RAISE(ABORT, 'audit_events is append-only');\n"
+        "END;\n"
+        "CREATE TABLE afterward (x INTEGER);"
+    )
+    statements = _split_statements(sql)
+    assert len(statements) == 2, statements
+    assert statements[0].startswith("-- append-only trigger\nCREATE TRIGGER")
+    assert statements[0].rstrip().endswith("END")
+    assert "RAISE(ABORT, 'audit_events is append-only')" in statements[0]
+    assert statements[1] == "CREATE TABLE afterward (x INTEGER)"
+
+
 def test_no_foreign_keys_migration_rolls_back_on_violation(tmp_path):
     d = tmp_path / "migrations"
     d.mkdir()
@@ -349,7 +405,7 @@ def test_backup_created_when_backup_dir_provided(tmp_path):
     try:
         apply_migrations(conn, REAL_MIGRATIONS, backup_dir=backup_dir)
         backups = list(backup_dir.glob("*.db"))
-        assert len(backups) == 6, backups
+        assert len(backups) == 7, backups
     finally:
         conn.close()
 

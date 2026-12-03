@@ -14,9 +14,8 @@ The UI renders this output; all SQL/query logic lives here, not in ``ui/``.
 
 from domain import evidence as rules
 from domain.connection_state import MEETING_REQUESTED, QUALIFIED_OPPORTUNITY
-from schemas import PlaybookConfig
+from services import idea_service
 from storage.repositories import ideas as ideas_repo
-from storage.repositories import playbooks as playbooks_repo
 
 # Categories the dashboard surfaces; ``unknown`` buckets NULL/uncategorized rows
 # so historical evidence is shown, never fabricated into a real category.
@@ -42,10 +41,8 @@ def _rate(numerator, denominator):
 
 def _load_config(conn, idea_id):
     """Return the idea's latest playbook config (default when absent)."""
-    row = playbooks_repo.latest_playbook(conn, idea_id)
-    if row is None:
-        return PlaybookConfig()
-    return PlaybookConfig.model_validate_json(row["config"])
+    config, _ = idea_service.get_playbook_config(conn, idea_id)
+    return config
 
 
 def _funnel(conn, idea_id):
@@ -65,11 +62,18 @@ def _funnel(conn, idea_id):
         "WHERE p.idea_id = ? AND o.accepted_at IS NOT NULL",
         (idea_id,),
     )
+    # A "response" is an accepted connection that has replied at least once, so
+    # the numerator is a strict subset of ``accepted`` and the response rate
+    # can never exceed 100%. Inbound events from non-accepted prospects (e.g.
+    # a reply to the invitation before acceptance) do not count.
     responses = _scalar(
         conn,
-        "SELECT COUNT(DISTINCT e.prospect_id) FROM conversation_events e "
-        "JOIN prospects p ON p.id = e.prospect_id "
-        "WHERE p.idea_id = ? AND e.direction = 'inbound'",
+        "SELECT COUNT(*) FROM outreach o JOIN prospects p ON p.id = o.prospect_id "
+        "WHERE p.idea_id = ? AND o.accepted_at IS NOT NULL "
+        "  AND EXISTS ("
+        "    SELECT 1 FROM conversation_events e "
+        "    WHERE e.prospect_id = o.prospect_id AND e.direction = 'inbound'"
+        "  )",
         (idea_id,),
     )
     conversations = _scalar(

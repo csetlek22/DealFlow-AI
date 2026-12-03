@@ -112,6 +112,14 @@ def person_dedup_key(name, organization_id, linkedin_url=None):
 
 # --- organization match decision ---
 
+class DedupResolutionError(Exception):
+    """A dedup review cannot be merged as requested (e.g. an identity clash).
+
+    The review stays pending; the caller is expected to surface the message so
+    a human can reconcile the records manually.
+    """
+
+
 class MatchDecision(str, Enum):
     HARD_MATCH = "hard_match"
     REVIEW = "review"

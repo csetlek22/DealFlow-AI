@@ -55,3 +55,50 @@ def has_pending_review(conn, organization_id):
         (organization_id, organization_id),
     ).fetchone()
     return row is not None
+
+
+def get_review(conn, review_id):
+    """Return a dedup-review row by id, or ``None``."""
+    return conn.execute(
+        "SELECT id, organization_id, candidate_id, reason, status, "
+        "       created_at, resolved_at "
+        "FROM dedup_reviews WHERE id = ?",
+        (review_id,),
+    ).fetchone()
+
+
+_RESOLUTION_STATUS = {
+    "same": "resolved_same",
+    "distinct": "resolved_distinct",
+}
+
+
+def resolve_review(conn, review_id, *, resolution, resolved_by, now=None):
+    """Resolve a pending dedup review as ``same`` or ``distinct``.
+
+    ``same`` marks the flagged organization as a duplicate of its candidate;
+    ``distinct`` keeps both organizations separate. The status and
+    ``resolved_at`` are recorded here; the service layer performs any merge and
+    writes the audit event in the same transaction. Raises ``ValueError`` on an
+    unknown resolution, an unknown review, or a review that is already resolved.
+    """
+    if resolution not in _RESOLUTION_STATUS:
+        raise ValueError(
+            f"Unknown resolution {resolution!r}; expected 'same' or 'distinct'."
+        )
+
+    review = get_review(conn, review_id)
+    if review is None:
+        raise ValueError(f"Unknown dedup review {review_id!r}.")
+    if review["status"] != "pending":
+        raise ValueError(
+            f"Dedup review {review_id!r} is already resolved "
+            f"(status {review['status']!r})."
+        )
+
+    ts = now or now_iso()
+    conn.execute(
+        "UPDATE dedup_reviews SET status = ?, resolved_at = ? WHERE id = ?",
+        (_RESOLUTION_STATUS[resolution], ts, review_id),
+    )
+    return get_review(conn, review_id)

@@ -15,6 +15,14 @@ reimplementing them:
 A RESTRICT violation is reported as ``deleted: False`` with a human-readable
 ``blocked_reason`` — never surfaced as a raw SQLite error and never partially
 applied.
+
+Query logic lives here, not in ``ui/``. Unlike the domain repositories, which
+hand-write SQL per entity, these operations are inherently schema-wide: they
+enumerate a fixed table list (``EXPORT_TABLES``) and map a small set of entity
+types (``_ENTITY_TABLES``) to their tables. The table names therefore have to be
+interpolated into the statements. They come only from those code constants —
+never from user input — so this is safe; everything variable (ids) is bound as
+a parameter.
 """
 
 import csv

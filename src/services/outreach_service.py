@@ -13,37 +13,27 @@ import sqlite3
 from agents import invite_note as invite_note_agent
 from domain import invite_note
 from domain.connection_state import (
+    DISCOVERED,
+    INVITE_READY,
+    INVITE_SENT,
+    QUALIFIED,
     ConcurrentOutreachViolation,
     GateViolation,
     InvalidTransition,
-    UnresolvedReviewError,
     assert_transition_allowed,
 )
-from schemas import PlaybookConfig
 from storage.repositories import audit as audit_repo
-from storage.repositories import dedup_reviews as dedup_reviews_repo
 from storage.repositories import ideas as ideas_repo
 from storage.repositories import organizations as organizations_repo
 from storage.repositories import outreach as outreach_repo
 from storage.repositories import people as people_repo
 from storage.repositories import prospects as prospects_repo
 from services import dnc as dnc_guard
-from services import idea_service
-
-DISCOVERED = "DISCOVERED"
-QUALIFIED = "QUALIFIED"
-INVITE_READY = "INVITE_READY"
-INVITE_SENT = "INVITE_SENT"
-
-# The exact message SQLite emits for the partial unique index that backs I6.
-_ACTIVE_OUTREACH_VIOLATION_MSG = "UNIQUE constraint failed: prospects.person_id"
-
+from services import guards, idea_service
 
 def _playbook_config(conn, idea_id):
-    latest = idea_service.latest_playbook(conn, idea_id)
-    if latest is None:
-        return PlaybookConfig()
-    return PlaybookConfig.model_validate_json(latest["config"])
+    config, _ = idea_service.get_playbook_config(conn, idea_id)
+    return config
 
 
 def _assert_no_conflicting_outreach(conn, prospect):
@@ -60,13 +50,7 @@ def _assert_no_conflicting_outreach(conn, prospect):
         )
 
 
-def _assert_no_unresolved_review(conn, prospect):
-    """Raise ``UnresolvedReviewError`` if the prospect's org has a pending dedup review."""
-    if dedup_reviews_repo.has_pending_review(conn, prospect["organization_id"]):
-        raise UnresolvedReviewError(
-            f"Organization {prospect['organization_id']} has an unresolved "
-            "deduplication review; this action is blocked."
-        )
+_assert_no_unresolved_review = guards.assert_no_unresolved_review
 
 
 def _prospect_context(conn, prospect, cfg):
@@ -119,9 +103,7 @@ def mark_qualified(conn, *, prospect_id, actor="user"):
     full qualification pipeline (T4). Qualification is blocked while the
     prospect's organization has an unresolved dedup review.
     """
-    prospect = prospects_repo.get_prospect(conn, prospect_id)
-    if prospect is None:
-        raise ValueError(f"Prospect not found: {prospect_id}")
+    prospect = guards.get_prospect(conn, prospect_id)
 
     assert_transition_allowed(prospect["state"], QUALIFIED)
     _assert_no_unresolved_review(conn, prospect)
@@ -152,9 +134,7 @@ def save_note(conn, *, prospect_id, note, language, actor="user"):
     dedup review is always blocked, whether drafting or re-drafting.
     """
     language = invite_note.normalize_language(language)
-    prospect = prospects_repo.get_prospect(conn, prospect_id)
-    if prospect is None:
-        raise ValueError(f"Prospect not found: {prospect_id}")
+    prospect = guards.get_prospect(conn, prospect_id)
 
     dnc_guard.assert_person_not_dnc(conn, prospect["person_id"], action="prepare an invitation")
 
@@ -198,11 +178,7 @@ def save_note(conn, *, prospect_id, note, language, actor="user"):
         return outreach_repo.find_by_prospect(conn, prospect_id)
     except sqlite3.IntegrityError as exc:
         conn.rollback()
-        if str(exc).strip() == _ACTIVE_OUTREACH_VIOLATION_MSG:
-            raise ConcurrentOutreachViolation(
-                f"Person {prospect['person_id']} already has active outreach "
-                "in another idea."
-            ) from exc
+        guards.raise_concurrent_outreach_if_duplicate(exc, prospect["person_id"])
         raise
     except Exception:
         conn.rollback()
@@ -216,9 +192,7 @@ def generate_note(conn, *, prospect_id, language=None, actor="user", model=None)
     regeneration happens on over-length output; a still-too-long note raises
     ``InviteNoteTooLong`` rather than being silently truncated.
     """
-    prospect = prospects_repo.get_prospect(conn, prospect_id)
-    if prospect is None:
-        raise ValueError(f"Prospect not found: {prospect_id}")
+    prospect = guards.get_prospect(conn, prospect_id)
 
     cfg = _playbook_config(conn, prospect["idea_id"])
     lang = invite_note.normalize_language(language or cfg.language)
@@ -241,9 +215,7 @@ def record_invitation_sent(conn, *, prospect_id, sent_by, actor="user"):
     ``INVITE_READY`` → ``INVITE_SENT``, setting ``sent_at``/``sent_by``. Recording
     an already-sent invitation is idempotent (does not overwrite the original).
     """
-    prospect = prospects_repo.get_prospect(conn, prospect_id)
-    if prospect is None:
-        raise ValueError(f"Prospect not found: {prospect_id}")
+    prospect = guards.get_prospect(conn, prospect_id)
 
     dnc_guard.assert_person_not_dnc(conn, prospect["person_id"], action="record an invitation as sent")
 

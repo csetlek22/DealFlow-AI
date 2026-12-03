@@ -23,14 +23,12 @@ from domain.connection_state import (
     GateViolation,
     is_person_dnc,
 )
-from schemas import PlaybookConfig
+from services import guards, idea_service
 from storage.repositories import audit as audit_repo
 from storage.repositories import conversation_events as events_repo
 from storage.repositories import evidence as evidence_repo
 from storage.repositories import message_drafts as drafts_repo
 from storage.repositories import people as people_repo
-from storage.repositories import playbooks as playbooks_repo
-from storage.repositories import prospects as prospects_repo
 
 # Recommended human actions per escalation reason (never auto-handled).
 _RECOMMENDED_ACTION = {
@@ -42,19 +40,8 @@ _RECOMMENDED_ACTION = {
 }
 
 
-def _get_prospect(conn, prospect_id):
-    prospect = prospects_repo.get_prospect(conn, prospect_id)
-    if prospect is None:
-        raise ValueError(f"Prospect not found: {prospect_id}")
-    return prospect
-
-
-def _load_playbook(conn, idea_id):
-    """Return ``(PlaybookConfig, version)`` for an idea (default when absent)."""
-    row = playbooks_repo.latest_playbook(conn, idea_id)
-    if row is None:
-        return PlaybookConfig(), None
-    return PlaybookConfig.model_validate_json(row["config"]), row["version"]
+_get_prospect = guards.get_prospect
+_load_playbook = idea_service.get_playbook_config
 
 
 def _transcript(events):

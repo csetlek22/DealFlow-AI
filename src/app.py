@@ -131,10 +131,11 @@ if st.button("🔎 Start Batch Sourcing", use_container_width=True):
             companies = None
             st.error(f"Configuration required — {e}")
 
-        if companies is None:
-            pass
-        elif not companies:
-            st.warning("No suitable companies were found.")
+        if not companies:
+            # ``None`` already reported as a configuration error above; an
+            # empty list means the search ran but returned nothing.
+            if companies is not None:
+                st.warning("No suitable companies were found.")
         else:
             st.session_state.batch_companies = companies
             st.session_state.threads = {}

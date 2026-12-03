@@ -11,7 +11,15 @@ import streamlit as st
 
 from domain.connection_state import (
     ACCEPTANCE_METHODS,
+    ACCEPTED_VERIFIED,
     ALLOWED_TRANSITIONS,
+    DECLINED,
+    DISCONNECTED,
+    DISCOVERED,
+    INVITE_READY,
+    INVITE_SENT,
+    OPTED_OUT,
+    REVIEW_REQUIRED,
     TERMINAL_STATES,
     DoNotContactError,
     GateViolation,
@@ -62,9 +70,9 @@ def _render_terminal_actions(conn, item):
     allowed = ALLOWED_TRANSITIONS.get(state, frozenset())
 
     actions = [
-        ("Opt out", "OPTED_OUT", connection_service.record_opt_out),
-        ("Decline", "DECLINED", connection_service.record_decline),
-        ("Disconnect", "DISCONNECTED", connection_service.record_disconnect),
+        ("Opt out", OPTED_OUT, connection_service.record_opt_out),
+        ("Decline", DECLINED, connection_service.record_decline),
+        ("Disconnect", DISCONNECTED, connection_service.record_disconnect),
     ]
     enabled = [a for a in actions if a[1] in allowed]
     if not enabled:
@@ -123,14 +131,14 @@ def render_invite_note_editor(conn, item):
         st.success(
             f"Invitation sent at {item['sent_at']} by {item['sent_by'] or '—'}"
         )
-        if state == "INVITE_SENT":
+        if state == INVITE_SENT:
             _render_acceptance(conn, item)
         elif accepted:
             st.success(
                 f"Accepted at {item['accepted_at']} "
                 f"(method: {item['acceptance_method'] or '—'})."
             )
-            if state == "ACCEPTED_VERIFIED":
+            if state == ACCEPTED_VERIFIED:
                 if st.button("Mark message ready", key=f"message_ready_{pid}"):
                     try:
                         connection_service.mark_message_ready(
@@ -148,7 +156,7 @@ def render_invite_note_editor(conn, item):
         _render_terminal_actions(conn, item)
         return
 
-    if state == "DISCOVERED":
+    if state == DISCOVERED:
         if st.button("Mark as qualified", key=f"qualify_{pid}"):
             try:
                 outreach_service.mark_qualified(conn, prospect_id=pid)
@@ -159,7 +167,7 @@ def render_invite_note_editor(conn, item):
         _render_terminal_actions(conn, item)
         return
 
-    if state == "REVIEW_REQUIRED":
+    if state == REVIEW_REQUIRED:
         st.warning("Resolve the identity review before preparing an invitation.")
         _render_terminal_actions(conn, item)
         return
@@ -206,7 +214,7 @@ def render_invite_note_editor(conn, item):
                 InvalidTransition, UnresolvedReviewError, DoNotContactError) as exc:
             st.error(f"Could not save: {exc}")
 
-    if state == "INVITE_READY":
+    if state == INVITE_READY:
         if c3.button("Invitation sent", key=f"send_{pid}"):
             try:
                 outreach_service.record_invitation_sent(

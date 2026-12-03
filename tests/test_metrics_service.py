@@ -279,6 +279,34 @@ def test_funnel_counts_and_rates(conn):
     }
 
 
+def test_responses_count_only_accepted_prospects_with_inbound(conn):
+    idea_id = _insert_idea(conn, name="ResponseSubset")
+    org1 = _insert_org(conn, "Acme", "acme.com")
+    org2 = _insert_org(conn, "Beta", "beta.com")
+    p1 = _insert_person(conn, org1, "A")
+    p2 = _insert_person(conn, org2, "B")
+
+    # Invitation sent (not accepted) that somehow has an inbound reply: must
+    # not inflate the responses numerator nor let the rate exceed 100%.
+    pr1 = _insert_prospect(conn, idea_id, org1, p1, "INVITE_SENT")
+    _insert_outreach(conn, pr1, sent=True)
+    _insert_event(conn, pr1, "inbound", "who are you?")
+    # Accepted with an inbound reply: counts.
+    pr2 = _insert_prospect(conn, idea_id, org2, p2, "ACCEPTED_VERIFIED")
+    _insert_outreach(conn, pr2, sent=True, accepted=True)
+    _insert_event(conn, pr2, "inbound", "hi")
+
+    m = metrics_service.compute_idea_metrics(conn, idea_id)
+
+    assert m["funnel"]["accepted_connections"] == 1
+    assert m["funnel"]["responses"] == 1
+    assert m["rates"]["response_rate"] == {
+        "numerator": 1,
+        "denominator": 1,
+        "value": 1.0,
+    }
+
+
 def test_commercial_signals_count_meeting_and_opportunity(conn):
     idea_id = _insert_idea(conn, name="Signals")
     org = _insert_org(conn, "Acme", "acme.com")

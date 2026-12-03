@@ -131,3 +131,17 @@ def attach_person(
         now=now,
     )
     return {"id": prospect_id, "state": state, "created": True}
+
+
+def reassign_organization(conn, *, from_organization_id, to_organization_id, now=None):
+    """Move every prospect from one organization to another.
+
+    Used by dedup-review resolution before the merged-away organization is
+    deleted (the ``prospects.organization_id`` foreign key is ``RESTRICT``).
+    """
+    ts = now or now_iso()
+    conn.execute(
+        "UPDATE prospects SET organization_id = ?, updated_at = ? "
+        "WHERE organization_id = ?",
+        (to_organization_id, ts, from_organization_id),
+    )
