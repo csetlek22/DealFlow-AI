@@ -8,9 +8,22 @@ writes to the database or decides rules.
 
 import streamlit as st
 
-from domain.connection_state import ConcurrentOutreachViolation, DoNotContactError
+from domain.connection_state import (
+    DISCOVERED,
+    INVITE_READY,
+    INVITE_SENT,
+    ConcurrentOutreachViolation,
+    DoNotContactError,
+)
+from domain.dedup import DedupResolutionError
 from services import identity_service, idea_service
 from storage.db import connect
+
+# Human-readable labels mapped to the service's canonical resolutions.
+_RESOLUTION_CHOICES = {
+    "Same company (merge)": "same",
+    "Different companies (keep separate)": "distinct",
+}
 
 
 def _render_review_queue(conn):
@@ -30,6 +43,28 @@ def _render_review_queue(conn):
             st.write(f"**Created:** {review['created_at']}")
             st.write(f"**Org domain:** {review['org_domain'] or '—'}")
             st.write(f"**Candidate domain:** {review['candidate_domain'] or '—'}")
+
+            choice = st.radio(
+                "Resolution",
+                list(_RESOLUTION_CHOICES),
+                key=f"resolution_{review['id']}",
+            )
+            note = st.text_area(
+                "Note (optional)", key=f"note_{review['id']}"
+            )
+            if st.button("Resolve review", key=f"resolve_{review['id']}"):
+                try:
+                    identity_service.resolve_dedup_review(
+                        conn,
+                        review["id"],
+                        resolution=_RESOLUTION_CHOICES[choice],
+                        resolved_by="user",
+                        note=note or None,
+                    )
+                    st.success("Dedup review resolved.")
+                    st.rerun()
+                except (DedupResolutionError, ValueError) as exc:
+                    st.error(f"Could not resolve review: {exc}")
 
 
 def _render_organizations(conn):
@@ -130,7 +165,7 @@ def _render_attach_person(conn):
             "Organization", org_options, format_func=lambda o: org_label[o]
         )
         state = st.selectbox(
-            "State", ["DISCOVERED", "INVITE_READY", "INVITE_SENT"]
+            "State", [DISCOVERED, INVITE_READY, INVITE_SENT]
         )
         if st.form_submit_button("Attach"):
             try:

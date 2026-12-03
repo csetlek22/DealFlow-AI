@@ -18,13 +18,12 @@ import sqlite3
 from domain.connection_state import (
     AWAITING_REPLY,
     DISCOVERY_ACTIVE,
-    UnresolvedReviewError,
     assert_transition_allowed,
 )
 from services import dnc as dnc_guard
+from services import guards
 from storage.repositories import audit as audit_repo
 from storage.repositories import conversation_events as conversation_events_repo
-from storage.repositories import dedup_reviews as dedup_reviews_repo
 from storage.repositories import prospects as prospects_repo
 
 DIRECTION_INBOUND = "inbound"
@@ -35,19 +34,8 @@ SOURCES = ("manual-entry", "linkedin-export", "paste")
 AUTHORED_BY = ("user", "ai")
 
 
-def _get_prospect(conn, prospect_id):
-    prospect = prospects_repo.get_prospect(conn, prospect_id)
-    if prospect is None:
-        raise ValueError(f"Prospect not found: {prospect_id}")
-    return prospect
-
-
-def _assert_no_unresolved_review(conn, prospect):
-    if dedup_reviews_repo.has_pending_review(conn, prospect["organization_id"]):
-        raise UnresolvedReviewError(
-            f"Organization {prospect['organization_id']} has an unresolved "
-            "deduplication review; this action is blocked."
-        )
+_get_prospect = guards.get_prospect
+_assert_no_unresolved_review = guards.assert_no_unresolved_review
 
 
 # --- reads ---

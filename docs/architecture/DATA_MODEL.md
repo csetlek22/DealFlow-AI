@@ -32,8 +32,10 @@ never writes application rows into `state.db`, and never writes checkpoints into
   distinct fields.
 - **Idempotent imports**: every imported row carries a `dedup_key`; re-running
   an import upserts on that key instead of creating duplicates.
-- **Audit trail**: every state-changing action writes an `audit_event`
-  (append-only).
+- **Audit trail**: every state-changing action writes an `audit_event`. The
+  table is append-only and immutable: `BEFORE UPDATE`/`BEFORE DELETE`
+  triggers (migration `0007_audit_immutable.sql`) abort any mutation, so
+  tampering raises `sqlite3.IntegrityError` instead of silently succeeding.
 - **Referential integrity in the database**: `PRAGMA foreign_keys = ON` on every
   connection; foreign keys with explicit `ON DELETE` rules. Invariants that SQL
   cannot express (the acceptance gate, evidence classes) are enforced in
@@ -300,6 +302,21 @@ real requirement (e.g. deep path analytics at scale) appears.
     match (see T2).
   `domain` is a partial `UNIQUE` index; `name_normalized` has a non-unique
   index for fast lookup.
+- **Review resolution** (issues #8): a pending `dedup_reviews` row is closed in
+  a single transaction (`services.identity_service.resolve_dedup_review`):
+  - `same` — the candidate organization is canonical. Every person owned by the
+    flagged (duplicate) organization is moved onto the candidate with a
+    recomputed `dedup_key`, and its prospects are reassigned. If a recomputed
+    person identity would collide with an existing person, the whole
+    transaction aborts with `DedupResolutionError` and the review stays
+    pending for human reconciliation. Missing `domain`/`website` on the
+    candidate is filled from the duplicate, then the now-empty duplicate
+    organization is deleted.
+  - `distinct` — both organizations are retained; only the review is closed.
+  Every resolution writes an append-only `dedup_review_resolved` audit event
+  (actor = `resolved_by`, metadata = resolution and optional note). After
+  resolution `dedup_reviews.has_pending_review` is false, so the acceptance
+  gate no longer blocks the affected prospects.
 - **Person** identity: `linkedin_url` if present (partial `UNIQUE`), else the
   computed `dedup_key = "name:<normalized>|org:<organization_id>"`. Emails are a
   hint, never authoritative. `dedup_key` is materialized `UNIQUE` so the

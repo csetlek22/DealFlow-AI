@@ -16,6 +16,7 @@ from domain.connection_state import (
     ConcurrentOutreachViolation,
     assert_attachable_state,
 )
+from domain.dedup import DedupResolutionError, person_dedup_key
 from services import dnc as dnc_guard
 from storage.repositories import audit as audit_repo
 from storage.repositories import dedup_reviews as dedup_reviews_repo
@@ -282,6 +283,117 @@ def attach_person_to_idea(
                 f"Person {person_id} already has active outreach in another idea."
             ) from exc
         raise
+    except Exception:
+        conn.rollback()
+        raise
+
+
+# --- dedup review resolution ---
+
+
+def _merge_duplicate_organization(conn, review):
+    """Merge the flagged organization into its candidate (``resolution="same"``).
+
+    The candidate is canonical. Every person moves onto it with a recomputed
+    dedup key; an identity collision aborts the merge before any write so the
+    review stays pending for human reconciliation. Prospects move next (the
+    ``prospects.organization_id`` FK is ``RESTRICT``), then missing organization
+    fields are copied across and the now-empty duplicate is deleted.
+    """
+    duplicate_id = review["organization_id"]
+    candidate_id = review["candidate_id"]
+    if candidate_id is None or organizations_repo.get_organization(
+        conn, candidate_id
+    ) is None:
+        raise ValueError(
+            f"Dedup review candidate {candidate_id!r} no longer exists."
+        )
+    if organizations_repo.get_organization(conn, duplicate_id) is None:
+        raise ValueError(
+            f"Dedup review organization {duplicate_id!r} no longer exists."
+        )
+
+    moved_people = people_repo.list_by_organization(conn, duplicate_id)
+
+    # Pre-flight: recompute each moved person's key and refuse the merge if it
+    # would collide with a *different* existing person. No writes happen yet.
+    planned = []
+    for person in moved_people:
+        new_key = person_dedup_key(
+            person["name"], candidate_id, person["linkedin_url"]
+        )
+        existing = people_repo.find_by_dedup_key(conn, new_key)
+        if existing is not None and existing["id"] != person["id"]:
+            raise DedupResolutionError(
+                f"Cannot merge organization {duplicate_id!r} into "
+                f"{candidate_id!r}: person {person['id']!r} would collide with "
+                f"existing person {existing['id']!r} (key {new_key!r})."
+            )
+        planned.append((person["id"], new_key))
+
+    for person_id, new_key in planned:
+        people_repo.move_to_organization(
+            conn, person_id, organization_id=candidate_id, dedup_key=new_key
+        )
+
+    prospects_repo.reassign_organization(
+        conn,
+        from_organization_id=duplicate_id,
+        to_organization_id=candidate_id,
+    )
+    organizations_repo.copy_missing_fields(
+        conn, target_id=candidate_id, source_id=duplicate_id
+    )
+    organizations_repo.delete_organization(conn, duplicate_id)
+
+
+def resolve_dedup_review(conn, review_id, *, resolution, resolved_by, note=None):
+    """Resolve a pending dedup review in a single transaction.
+
+    ``resolution`` is ``"same"`` (merge the flagged organization into its
+    candidate) or ``"distinct"`` (keep both organizations). An audit event
+    records the decision and actor. On any failure the transaction rolls back,
+    so a review that could not be merged stays pending.
+    """
+    if resolution not in ("same", "distinct"):
+        raise ValueError(
+            f"Unknown resolution {resolution!r}; expected 'same' or 'distinct'."
+        )
+
+    try:
+        review = dedup_reviews_repo.get_review(conn, review_id)
+        if review is None:
+            raise ValueError(f"Unknown dedup review {review_id!r}.")
+        if review["status"] != "pending":
+            raise ValueError(
+                f"Dedup review {review_id!r} is already resolved "
+                f"(status {review['status']!r})."
+            )
+
+        # Resolve first: deleting a merged-away organization cascades its
+        # review rows (``ON DELETE CASCADE``), so the pending flag must be
+        # cleared before the duplicate is removed. A later failure still rolls
+        # the whole transaction back, leaving the review pending.
+        dedup_reviews_repo.resolve_review(
+            conn,
+            review_id,
+            resolution=resolution,
+            resolved_by=resolved_by,
+        )
+        if resolution == "same":
+            _merge_duplicate_organization(conn, review)
+        metadata = {"resolution": resolution}
+        if note:
+            metadata["note"] = note
+        audit_repo.write_audit(
+            conn,
+            entity_type="dedup_review",
+            entity_id=review_id,
+            action="dedup_review_resolved",
+            actor=resolved_by,
+            metadata=metadata,
+        )
+        conn.commit()
     except Exception:
         conn.rollback()
         raise

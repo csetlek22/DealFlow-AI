@@ -320,6 +320,47 @@ def test_acceptance_blocked_by_pending_review(conn):
     assert _state(conn, prospect_id) == INVITE_SENT
 
 
+def test_acceptance_succeeds_after_dedup_review_resolved(conn):
+    prospect_id = _make_prospect(conn)
+    _to_invite_sent(conn, prospect_id)
+    original = conn.execute(
+        "SELECT organization_id, person_id FROM prospects WHERE id = ?",
+        (prospect_id,),
+    ).fetchone()
+    candidate = identity_service.add_organization(
+        conn, name="Acme Duplicate", domain="acmedup.com"
+    )
+    review_id = dedup_reviews_repo.create_review(
+        conn,
+        organization_id=original["organization_id"],
+        candidate_id=candidate.id,
+        reason="dup",
+    )
+
+    with pytest.raises(UnresolvedReviewError):
+        connection_service.record_acceptance(
+            conn, prospect_id=prospect_id, accepted_by="user", acceptance_method="manual"
+        )
+
+    identity_service.resolve_dedup_review(
+        conn, review_id, resolution="same", resolved_by="alice"
+    )
+
+    # The prospect and its person were merged onto the canonical organization.
+    merged = conn.execute(
+        "SELECT organization_id, person_id FROM prospects WHERE id = ?",
+        (prospect_id,),
+    ).fetchone()
+    assert merged["organization_id"] == candidate.id
+    assert merged["person_id"] == original["person_id"]
+
+    # The review no longer blocks the gate: acceptance succeeds end-to-end.
+    result = connection_service.record_acceptance(
+        conn, prospect_id=prospect_id, accepted_by="user", acceptance_method="manual"
+    )
+    assert result["state"] == "ACCEPTED_VERIFIED"
+
+
 # --- archived idea blocks acceptance (gate condition 4) ---
 
 

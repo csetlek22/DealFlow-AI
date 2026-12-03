@@ -71,6 +71,29 @@ def _split_statements(sql):
     in_line_comment = False
     in_block_comment = False
 
+    # ``CREATE TRIGGER ... BEGIN ... END`` bodies contain internal semicolons
+    # that must stay inside the trigger statement rather than splitting it.
+    statement_has_create = False
+    statement_is_trigger = False
+    in_trigger_body = False
+    current_word = ""
+    last_word = ""
+
+    def _flush_word():
+        nonlocal current_word, last_word
+        nonlocal statement_has_create, statement_is_trigger, in_trigger_body
+        if not current_word:
+            return
+        word = current_word.upper()
+        if word == "CREATE":
+            statement_has_create = True
+        elif word == "TRIGGER" and statement_has_create:
+            statement_is_trigger = True
+        elif word == "BEGIN" and statement_is_trigger:
+            in_trigger_body = True
+        last_word = word
+        current_word = ""
+
     while i < n:
         c = sql[i]
         nxt = sql[i + 1] if i + 1 < n else ""
@@ -141,13 +164,26 @@ def _split_statements(sql):
             continue
 
         if c == ";":
+            _flush_word()
+            if in_trigger_body and last_word != "END":
+                buf.append(c)
+                i += 1
+                continue
             statement = "".join(buf).strip()
             if statement:
                 statements.append(statement)
             buf = []
+            statement_has_create = False
+            statement_is_trigger = False
+            in_trigger_body = False
+            last_word = ""
             i += 1
             continue
 
+        if c.isalnum() or c == "_":
+            current_word += c
+        else:
+            _flush_word()
         buf.append(c)
         i += 1
 

@@ -187,6 +187,19 @@ def latest_playbook(conn, idea_id):
     return playbooks_repo.latest_playbook(conn, idea_id)
 
 
+def get_playbook_config(conn, idea_id):
+    """Return ``(PlaybookConfig, version)`` for an idea.
+
+    ``version`` is ``None`` and the config is the deterministic default when the
+    idea has no playbook yet. Used by the evidence, metrics, and outreach
+    services so playbook loading has a single implementation.
+    """
+    latest = playbooks_repo.latest_playbook(conn, idea_id)
+    if latest is None:
+        return PlaybookConfig(), None
+    return PlaybookConfig.model_validate_json(latest["config"]), latest["version"]
+
+
 # --- seeding ---
 
 def seed_ideas(conn, *, actor="user"):

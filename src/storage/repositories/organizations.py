@@ -205,3 +205,33 @@ def list_names_and_domains(conn):
         if row["domain"]:
             domains.add(row["domain"])
     return names, domains
+
+
+def copy_missing_fields(conn, *, target_id, source_id, now=None):
+    """Fill the target's blank ``website``/``domain`` from the source org.
+
+    Existing target values always win; only missing data is carried across a
+    dedup merge.
+    """
+    source = conn.execute(
+        "SELECT website, domain FROM organizations WHERE id = ?", (source_id,)
+    ).fetchone()
+    if source is None:
+        return
+    ts = now or now_iso()
+    conn.execute(
+        "UPDATE organizations SET "
+        "website = COALESCE(NULLIF(website, ''), ?), "
+        "domain = COALESCE(NULLIF(domain, ''), ?), "
+        "updated_at = ? WHERE id = ?",
+        (source["website"], source["domain"], ts, target_id),
+    )
+
+
+def delete_organization(conn, organization_id):
+    """Delete a merged-away organization row.
+
+    Callers must have already reassigned its people and prospects; the schema's
+    ``RESTRICT`` foreign key from ``prospects`` enforces that ordering.
+    """
+    conn.execute("DELETE FROM organizations WHERE id = ?", (organization_id,))

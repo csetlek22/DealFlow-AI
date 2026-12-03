@@ -20,7 +20,7 @@ SRC = REPO / "src"
 sys.path.insert(0, str(SRC))
 
 from domain.connection_state import ConcurrentOutreachViolation, InvalidTransition
-from domain.dedup import MatchDecision, ReviewReason
+from domain.dedup import DedupResolutionError, MatchDecision, ReviewReason
 from services import identity_service, idea_service
 from storage.db import connect
 
@@ -341,4 +341,157 @@ def test_attach_person_rejects_missing_entities(conn):
     with pytest.raises(ValueError):
         identity_service.attach_person_to_idea(
             conn, idea_id=idea_id, organization_id=org.id, person_id="missing"
+        )
+
+
+# --- dedup review resolution ---
+
+
+def _review_pair(conn):
+    """Return ``(candidate, duplicate, review_id)`` for a pending name match.
+
+    ``candidate`` has a domain; ``duplicate`` is the same name without one, so
+    the identity rules route it to the review queue instead of a silent merge.
+    """
+    candidate = _make_org(conn, name="Acme Inc", domain="acme.com")
+    duplicate = identity_service.add_organization(conn, name="Acme Inc")
+    reviews = identity_service.list_pending_reviews(conn)
+    assert len(reviews) == 1
+    return candidate, duplicate, reviews[0]["id"]
+
+
+def test_resolve_dedup_review_same_merges_people_and_prospects(conn):
+    import json
+
+    candidate, duplicate, review_id = _review_pair(conn)
+    idea_id = _make_idea(conn)
+    person_id, _ = _make_person(
+        conn, name="Jane Doe", organization_id=duplicate.id
+    )
+    attach = identity_service.attach_person_to_idea(
+        conn,
+        idea_id=idea_id,
+        organization_id=duplicate.id,
+        person_id=person_id,
+        state="DISCOVERED",
+    )
+
+    identity_service.resolve_dedup_review(
+        conn,
+        review_id,
+        resolution="same",
+        resolved_by="alice",
+        note="same company",
+    )
+
+    person = conn.execute(
+        "SELECT organization_id, dedup_key FROM people WHERE id = ?", (person_id,)
+    ).fetchone()
+    assert person["organization_id"] == candidate.id
+    assert person["dedup_key"] == f"name:jane doe|org:{candidate.id}"
+
+    prospect = conn.execute(
+        "SELECT organization_id FROM prospects WHERE id = ?", (attach["id"],)
+    ).fetchone()
+    assert prospect["organization_id"] == candidate.id
+
+    # The now-empty duplicate organization is gone; the review is resolved.
+    assert conn.execute(
+        "SELECT 1 FROM organizations WHERE id = ?", (duplicate.id,)
+    ).fetchone() is None
+    assert identity_service.list_pending_reviews(conn) == []
+
+    audits = _audit_rows(conn, "dedup_review_resolved")
+    assert len(audits) == 1
+    assert audits[0]["entity_type"] == "dedup_review"
+    assert audits[0]["entity_id"] == review_id
+    assert audits[0]["actor"] == "alice"
+    metadata = json.loads(audits[0]["metadata"])
+    assert metadata == {"resolution": "same", "note": "same company"}
+
+
+def test_resolve_dedup_review_same_copies_missing_domain_and_website(conn):
+    candidate = _make_org(conn, name="Acme Inc", domain="acme.com")
+    duplicate = identity_service.add_organization(
+        conn, name="Acme Inc", website="https://www.acme.example"
+    )
+    review_id = identity_service.list_pending_reviews(conn)[0]["id"]
+
+    identity_service.resolve_dedup_review(
+        conn, review_id, resolution="same", resolved_by="alice"
+    )
+
+    row = conn.execute(
+        "SELECT domain, website FROM organizations WHERE id = ?", (candidate.id,)
+    ).fetchone()
+    assert row["website"] == "https://www.acme.example"
+    assert row["domain"] == "acme.com"
+    assert conn.execute(
+        "SELECT 1 FROM organizations WHERE id = ?", (duplicate.id,)
+    ).fetchone() is None
+
+
+def test_resolve_dedup_review_distinct_keeps_both_orgs(conn):
+    candidate, duplicate, review_id = _review_pair(conn)
+    person_id, _ = _make_person(
+        conn, name="Jane Doe", organization_id=duplicate.id
+    )
+
+    identity_service.resolve_dedup_review(
+        conn, review_id, resolution="distinct", resolved_by="bob"
+    )
+
+    # No merge: people and both organizations stay as they were.
+    person = conn.execute(
+        "SELECT organization_id FROM people WHERE id = ?", (person_id,)
+    ).fetchone()
+    assert person["organization_id"] == duplicate.id
+    assert conn.execute(
+        "SELECT 1 FROM organizations WHERE id = ?", (candidate.id,)
+    ).fetchone() is not None
+    assert conn.execute(
+        "SELECT 1 FROM organizations WHERE id = ?", (duplicate.id,)
+    ).fetchone() is not None
+    assert identity_service.list_pending_reviews(conn) == []
+
+
+def test_resolve_dedup_review_same_collision_aborts_and_stays_pending(conn):
+    candidate, duplicate, review_id = _review_pair(conn)
+    _make_person(conn, name="Jane Doe", organization_id=candidate.id)
+    moved_id, _ = _make_person(
+        conn, name="Jane Doe", organization_id=duplicate.id
+    )
+
+    with pytest.raises(DedupResolutionError):
+        identity_service.resolve_dedup_review(
+            conn, review_id, resolution="same", resolved_by="alice"
+        )
+
+    # The whole merge was rolled back: review pending, orgs and people intact.
+    pending = identity_service.list_pending_reviews(conn)
+    assert [r["id"] for r in pending] == [review_id]
+    moved = conn.execute(
+        "SELECT organization_id FROM people WHERE id = ?", (moved_id,)
+    ).fetchone()
+    assert moved["organization_id"] == duplicate.id
+    assert conn.execute(
+        "SELECT 1 FROM organizations WHERE id = ?", (duplicate.id,)
+    ).fetchone() is not None
+    assert _audit_rows(conn, "dedup_review_resolved") == []
+
+
+def test_resolve_dedup_review_rejects_unknown_and_already_resolved(conn):
+    _, _, review_id = _review_pair(conn)
+
+    with pytest.raises(ValueError):
+        identity_service.resolve_dedup_review(
+            conn, "does-not-exist", resolution="same", resolved_by="alice"
+        )
+
+    identity_service.resolve_dedup_review(
+        conn, review_id, resolution="distinct", resolved_by="alice"
+    )
+    with pytest.raises(ValueError):
+        identity_service.resolve_dedup_review(
+            conn, review_id, resolution="same", resolved_by="alice"
         )

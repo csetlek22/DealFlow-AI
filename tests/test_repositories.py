@@ -10,6 +10,7 @@ SRC = REPO / "src"
 sys.path.insert(0, str(SRC))
 
 from storage.db import connect
+from storage.repositories import dedup_reviews as dedup_reviews_repo
 from storage.repositories.organizations import (
     find_by_domain,
     list_names_and_domains,
@@ -104,3 +105,89 @@ def test_upsert_person_dedups_by_name_and_org(conn):
 
     # Dedup key is materialized correctly.
     assert find_by_dedup_key(conn, f"name:jane|org:{org1}")["id"] == person_id
+
+
+# --- dedup review resolution ---
+
+
+def _review_for_two_orgs(conn):
+    """Create two unrelated orgs plus a pending review, returning their ids."""
+    candidate_id, _ = upsert_organization(conn, name="Acme Inc", domain="acme.com")
+    duplicate_id, _ = upsert_organization(
+        conn, name="Acme Holdings", domain="acme-holdings.com"
+    )
+    review_id = dedup_reviews_repo.create_review(
+        conn,
+        organization_id=duplicate_id,
+        candidate_id=candidate_id,
+        reason="name_without_domain",
+        now="2024-01-01T00:00:00Z",
+    )
+    return candidate_id, duplicate_id, review_id
+
+
+def test_resolve_review_same_marks_resolved_same(conn):
+    candidate_id, duplicate_id, review_id = _review_for_two_orgs(conn)
+
+    dedup_reviews_repo.resolve_review(
+        conn,
+        review_id,
+        resolution="same",
+        resolved_by="alice",
+        now="2024-02-02T00:00:00Z",
+    )
+
+    row = dedup_reviews_repo.get_review(conn, review_id)
+    assert row["status"] == "resolved_same"
+    assert row["resolved_at"] == "2024-02-02T00:00:00Z"
+    # Once resolved the organization is no longer blocked by a pending review.
+    assert dedup_reviews_repo.has_pending_review(conn, duplicate_id) is False
+    assert dedup_reviews_repo.has_pending_review(conn, candidate_id) is False
+
+
+def test_resolve_review_distinct_marks_resolved_distinct(conn):
+    _, duplicate_id, review_id = _review_for_two_orgs(conn)
+
+    dedup_reviews_repo.resolve_review(
+        conn,
+        review_id,
+        resolution="distinct",
+        resolved_by="alice",
+        now="2024-02-02T00:00:00Z",
+    )
+
+    row = dedup_reviews_repo.get_review(conn, review_id)
+    assert row["status"] == "resolved_distinct"
+    assert row["resolved_at"] == "2024-02-02T00:00:00Z"
+    assert dedup_reviews_repo.has_pending_review(conn, duplicate_id) is False
+
+
+def test_resolve_review_rejects_unknown_resolution(conn):
+    _, _, review_id = _review_for_two_orgs(conn)
+
+    with pytest.raises(ValueError, match="resolution"):
+        dedup_reviews_repo.resolve_review(
+            conn, review_id, resolution="merge", resolved_by="alice"
+        )
+
+    # The review is untouched: it stays pending.
+    assert dedup_reviews_repo.get_review(conn, review_id)["status"] == "pending"
+
+
+def test_resolve_review_rejects_unknown_review(conn):
+    with pytest.raises(ValueError, match="review"):
+        dedup_reviews_repo.resolve_review(
+            conn, "does-not-exist", resolution="same", resolved_by="alice"
+        )
+
+
+def test_resolve_review_rejects_already_resolved_review(conn):
+    _, _, review_id = _review_for_two_orgs(conn)
+    dedup_reviews_repo.resolve_review(
+        conn, review_id, resolution="same", resolved_by="alice"
+    )
+
+    with pytest.raises(ValueError, match="already resolved"):
+        dedup_reviews_repo.resolve_review(
+            conn, review_id, resolution="distinct", resolved_by="alice"
+        )
