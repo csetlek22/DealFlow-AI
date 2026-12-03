@@ -21,12 +21,17 @@ Validation Dashboard and idea comparison read these classes separately.
 ## Fields
 
 ```
-class, claim, source, confidence, extraction_method, supports_hypothesis, created_at
+class, claim, source, confidence, extraction_method, supports_hypothesis, category, created_at
 ```
 
 - `source` is a URL, a `conversation_event.id`, or `playbook:<version>`.
 - `extraction_method` ∈ {`human`, `llm-structured`, `search`}.
 - `supports_hypothesis` ∈ {1, 0, null}: null = not yet determinable (unverified).
+- `category` ∈ {`problem`, `existing_solution`, `workflow_cost`,
+  `commercial_signal`, `other`} or null = unknown/uncategorized. `category` is an
+  orthogonal bucketing on top of `class`; it labels *what* a claim is about, while
+  `class` keeps the provenance-of-truth. Historical rows and uncategorized
+  extractions stay null — never fabricated into a category.
 
 ## Rules
 
@@ -47,11 +52,14 @@ columns on the prospect.
 
 ## Validation view
 
-The dashboard aggregates by class:
+The dashboard aggregates by class and category:
 
 - `customer_statement` count vs `ai_inference` count (honesty indicator)
 - `unverified_hypothesis` list (unanswered hypotheses)
 - per-prospect and per-idea `supports_hypothesis` tallies (with denominators)
+- `category` tallies for recurring problems, existing solutions, workflow costs,
+  and commercial signals — counted from `customer_statement` rows only, so an
+  AI inference is never presented as a verified customer statement
 
 ## Acceptance criteria
 

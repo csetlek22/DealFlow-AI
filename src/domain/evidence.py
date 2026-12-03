@@ -41,6 +41,23 @@ LLM_STRUCTURED = "llm-structured"
 SEARCH = "search"
 EXTRACTION_METHODS = (HUMAN, LLM_STRUCTURED, SEARCH)
 
+# Evidence categories (T7). Independent of class: class stays the
+# provenance-of-truth; category labels *what* a claim is about. ``None`` means
+# "unknown, not categorized" and is never fabricated (historical rows and
+# uncategorized extractions stay NULL).
+PROBLEM = "problem"
+EXISTING_SOLUTION = "existing_solution"
+WORKFLOW_COST = "workflow_cost"
+COMMERCIAL_SIGNAL = "commercial_signal"
+OTHER = "other"
+EVIDENCE_CATEGORIES = (
+    PROBLEM,
+    EXISTING_SOLUTION,
+    WORKFLOW_COST,
+    COMMERCIAL_SIGNAL,
+    OTHER,
+)
+
 # Claim kinds the LLM may emit; the deterministic layer maps kind -> class.
 STATEMENT = "statement"
 INFERENCE = "inference"
@@ -295,6 +312,21 @@ def assert_valid_evidence(cls, *, confidence, extraction_method):
             f"Unknown extraction_method: {extraction_method!r}; "
             f"must be one of {EXTRACTION_METHODS}"
         )
+
+
+def assert_valid_category(category):
+    """Return ``category`` when it is ``None`` or a canonical category, else raise.
+
+    ``None`` is the "unknown / not categorized" value: historical rows and
+    uncategorized extractions are allowed through as ``None``, never coerced to
+    a fabricated category.
+    """
+    if category is not None and category not in EVIDENCE_CATEGORIES:
+        raise InvalidEvidenceError(
+            f"Unknown evidence category: {category!r}; must be one of "
+            f"{EVIDENCE_CATEGORIES} or None"
+        )
+    return category
 
 
 # Function/question words stripped before paraphrase comparison so reworded

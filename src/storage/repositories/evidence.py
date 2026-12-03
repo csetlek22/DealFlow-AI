@@ -13,7 +13,7 @@ from storage.ids import new_ulid, now_iso
 
 _COLUMNS = (
     "id, prospect_id, class, claim, source, confidence, extraction_method, "
-    "supports_hypothesis, created_at"
+    "supports_hypothesis, category, created_at"
 )
 
 
@@ -36,12 +36,16 @@ def insert_evidence(
     confidence,
     extraction_method,
     supports_hypothesis=None,
+    category=None,
     now=None,
 ):
     """Insert an evidence row and return ``{"id", "created"}``.
 
     Idempotent on ``(prospect_id, class, source, claim)``: an existing identical
-    claim is returned unchanged instead of a duplicate row.
+    claim is returned unchanged instead of a duplicate row. ``category`` is an
+    orthogonal bucketing (``None`` = unknown/not categorized); it is not part of
+    the idempotency key, so re-analysis of an already-persisted claim does not
+    duplicate it.
     """
     existing = find_existing(conn, prospect_id, cls, source, claim)
     if existing is not None:
@@ -53,8 +57,8 @@ def insert_evidence(
         conn.execute(
             "INSERT INTO evidence "
             "(id, prospect_id, class, claim, source, confidence, "
-            " extraction_method, supports_hypothesis, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " extraction_method, supports_hypothesis, category, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 evidence_id,
                 prospect_id,
@@ -64,6 +68,7 @@ def insert_evidence(
                 confidence,
                 extraction_method,
                 supports_hypothesis,
+                category,
                 ts,
             ),
         )
