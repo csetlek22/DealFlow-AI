@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Local Messaging Mock</title>
+<style>
+  body { font-family: sans-serif; margin: 1.5rem; color: #222; }
+  main { display: flex; gap: 2rem; align-items: flex-start; }
+  section { border: 1px solid #ccc; border-radius: 6px; padding: 0.75rem 1rem; min-width: 260px; }
+  h1 { font-size: 1.2rem; }
+  h2 { font-size: 0.95rem; margin: 0.5rem 0; }
+  ul { list-style: none; padding: 0; margin: 0; }
+  li { padding: 0.35rem 0.5rem; border-radius: 4px; cursor: default; }
+  li.conversation { cursor: pointer; }
+  li.conversation.active, li.conversation:hover { background: #e8f0fe; }
+  li.message { margin: 0.3rem 0; padding: 0.4rem 0.6rem; background: #f4f4f4; }
+  li.message[data-direction="outbound"] { background: #e6f4ea; }
+  #thread { margin-top: 0.75rem; }
+  #message-input { width: 100%; box-sizing: border-box; margin-top: 0.5rem; }
+  #send-button { margin-top: 0.4rem; }
+</style>
+</head>
+<body>
+<h1>Local Messaging Mock</h1>
+<div id="session" data-authenticated="true" data-profile="mock-operator">Signed in as mock-operator</div>
+<main>
+  <section id="inbox">
+    <h2>Inbox</h2>
+    <ul id="conversations"></ul>
+    <div id="thread">
+      <h2>Conversation</h2>
+      <ul id="messages"></ul>
+      <textarea id="message-input" placeholder="Write a reply..."></textarea>
+      <button id="send-button" type="button">Send</button>
+    </div>
+  </section>
+  <section id="connections-section">
+    <h2>Connections</h2>
+    <ul id="connections"></ul>
+  </section>
+  <section id="sent-invitations-section">
+    <h2>Sent invitations</h2>
+    <ul id="sent-invitations"></ul>
+  </section>
+  <section id="invitations-section">
+    <h2>Received invitations</h2>
+    <ul id="invitations"></ul>
+  </section>
+</main>
+<script>
+"use strict";
+var state = null;
+var selected = null;
+
+function esc(value) {
+  return String(value)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function renderList(id, items, render) {
+  document.getElementById(id).innerHTML = items.map(render).join("");
+}
+
+function renderAll() {
+  var session = document.getElementById("session");
+  session.dataset.authenticated = String(state.authenticated);
+  session.dataset.profile = state.profile || "";
+  session.textContent = state.authenticated
+    ? "Signed in as " + state.profile
+    : "Not signed in";
+
+  renderList("connections", state.connections, function (c) {
+    return '<li class="connection" data-name="' + esc(c.name) +
+      '" data-profile-url="' + esc(c.profile_url) + '">' + esc(c.name) + "</li>";
+  });
+  renderList("sent-invitations", state.sent_invitations, function (i) {
+    return '<li class="sent-invitation" data-name="' + esc(i.name) +
+      '" data-profile-url="' + esc(i.profile_url) +
+      '" data-status="' + esc(i.status) +
+      '" data-sent-at="' + esc(i.sent_at) + '">' + esc(i.name) +
+      " (" + esc(i.status) + ")</li>";
+  });
+  renderList("invitations", state.invitations, function (i) {
+    return '<li class="invitation" data-name="' + esc(i.name) +
+      '" data-profile-url="' + esc(i.profile_url) +
+      '" data-received-at="' + esc(i.received_at) + '">' + esc(i.name) + "</li>";
+  });
+  renderList("conversations", state.conversations, function (c) {
+    return '<li class="conversation" data-conversation-id="' +
+      esc(c.conversation_id) + '" data-participant-name="' +
+      esc(c.participant_name) + '" data-profile-url="' +
+      esc(c.profile_url) + '">' + esc(c.participant_name) + "</li>";
+  });
+
+  Array.prototype.forEach.call(
+    document.querySelectorAll("li.conversation"),
+    function (el) {
+      el.addEventListener("click", function () {
+        selectConversation(el.dataset.conversationId);
+      });
+    }
+  );
+  renderMessages();
+}
+
+function selectConversation(conversationId) {
+  selected = conversationId;
+  renderMessages();
+}
+
+function renderMessages() {
+  var list = document.getElementById("messages");
+  if (!selected) {
+    list.innerHTML = "";
+    list.removeAttribute("data-rendered-for");
+    return;
+  }
+  // Handshake for the driving client: the marker is dropped now and set
+  // again only once the freshly fetched thread is in the DOM, so a reader
+  // waiting on it never observes a stale thread.
+  list.removeAttribute("data-rendered-for");
+  list.innerHTML = "";
+  fetch("/api/conversations/" + encodeURIComponent(selected) + "/messages")
+    .then(function (response) { return response.json(); })
+    .then(function (messages) {
+      list.innerHTML = messages.map(function (m) {
+        return '<li class="message" data-message-id="' + esc(m.message_id) +
+          '" data-direction="' + esc(m.direction) +
+          '" data-sent-at="' + esc(m.sent_at) + '">' +
+          '<span class="message-text">' + esc(m.content) + "</span></li>";
+      }).join("");
+      list.dataset.renderedFor = selected;
+    });
+}
+
+function sendMessage() {
+  if (!selected) { return; }
+  var input = document.getElementById("message-input");
+  var text = input.value;
+  if (!text) { return; }
+  fetch("/api/send", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ conversation_id: selected, text: text }),
+  }).then(function (response) {
+    if (!response.ok) { throw new Error("send failed"); }
+    input.value = "";
+    renderMessages();
+  });
+}
+
+document.getElementById("send-button").addEventListener("click", sendMessage);
+
+fetch("/api/state")
+  .then(function (response) { return response.json(); })
+  .then(function (loaded) { state = loaded; renderAll(); });
+</script>
+</body>
+</html>
