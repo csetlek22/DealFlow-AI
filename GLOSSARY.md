@@ -70,6 +70,12 @@ that blur the distinctions below.
 - **Conversation** — the ordered set of messages/events with an accepted contact.
 - **Message draft** — AI-generated, human-edited text. Sent only after explicit
   human approval of that specific action.
+- **Staged reply draft** — the Daily Run's proposed next message for one person
+  under one Idea, staged from a single per-Idea Copilot call. Versioned per
+  person (`draft_version`; earlier versions frozen, latest marked); status
+  starts `proposed` (or `escalated` for operator-judgment triggers such as
+  meeting/pricing) and later moves to `approved`/`rejected`/`expired`/
+  `replaced`. Staging only: never sent without approval (ADR-003).
 - **Outreach** — the human-supervised LinkedIn workflow, advancing only through
   the staged boundary: mock first, then real LinkedIn read-only, then
   human-approved writes, then (gated) unattended execution. Stealth, CAPTCHA

@@ -18,8 +18,19 @@ SRC = REPO / "src"
 sys.path.insert(0, str(SRC))
 
 from linkedin.fake import FakeLinkedInClient
+from schemas import IdeaReplyDrafts
 from services import conversation_service, daily_run_service, idea_service, identity_service
 from storage.db import connect
+
+
+class _QuietModel:
+    """Fake model seam: an empty batch, so no real LLM call can ever run."""
+
+    def with_structured_output(self, schema):
+        return self
+
+    def invoke(self, prompt):
+        return IdeaReplyDrafts()
 
 
 @pytest.fixture
@@ -54,7 +65,7 @@ def test_run_reads_seeded_conversations_and_saves_them_exactly_once(conn):
     )
     client = FakeLinkedInClient()
 
-    run = daily_run_service.run_daily(conn, client=client)
+    run = daily_run_service.run_daily(conn, client=client, model=_QuietModel())
 
     # The run completed and recorded every phase transition it reached.
     assert run["status"] == "completed"
@@ -92,8 +103,8 @@ def test_re_run_is_idempotent_and_each_run_records_itself(conn):
     )
     client = FakeLinkedInClient()
 
-    first = daily_run_service.run_daily(conn, client=client)
-    second = daily_run_service.run_daily(conn, client=client)
+    first = daily_run_service.run_daily(conn, client=client, model=_QuietModel())
+    second = daily_run_service.run_daily(conn, client=client, model=_QuietModel())
 
     # The re-run reads the same messages but creates nothing new: the
     # existing source_event_key dedup absorbs every message.
@@ -156,7 +167,7 @@ def test_read_cap_hard_stops_with_phase_reason_and_time_logged(conn, caplog):
     client = FakeLinkedInClient(conversations=conversations)
 
     with caplog.at_level(logging.WARNING, logger="services.daily_run_service"):
-        run = daily_run_service.run_daily(conn, client=client, read_cap=1)
+        run = daily_run_service.run_daily(conn, client=client, read_cap=1, model=_QuietModel())
 
     # The run stopped at the cap: one message read, one saved, second
     # conversation never touched.
@@ -180,7 +191,7 @@ def test_read_cap_hard_stops_with_phase_reason_and_time_logged(conn, caplog):
 def test_unauthenticated_session_hard_stops_before_any_read(conn):
     client = FakeLinkedInClient(authenticated=False)
 
-    run = daily_run_service.run_daily(conn, client=client)
+    run = daily_run_service.run_daily(conn, client=client, model=_QuietModel())
 
     assert run["status"] == "stopped"
     assert run["stop_reason"] == "session-not-authenticated"
@@ -200,7 +211,7 @@ def test_run_lifecycle_writes_audit_rows(conn):
     )
     client = FakeLinkedInClient()
 
-    run = daily_run_service.run_daily(conn, client=client)
+    run = daily_run_service.run_daily(conn, client=client, model=_QuietModel())
 
     rows = conn.execute(
         "SELECT action, entity_type, entity_id, actor FROM audit_events "
