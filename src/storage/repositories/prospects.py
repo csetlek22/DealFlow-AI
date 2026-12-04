@@ -32,6 +32,15 @@ def find_by_idea_and_person(conn, idea_id, person_id):
     ).fetchone()
 
 
+def find_by_person(conn, person_id):
+    """Return the person's prospect (at most one per person), or ``None``."""
+    return conn.execute(
+        "SELECT id, idea_id, organization_id, person_id, state FROM prospects "
+        "WHERE person_id = ? ORDER BY created_at ASC",
+        (person_id,),
+    ).fetchone()
+
+
 def get_prospect(conn, prospect_id):
     """Return a prospect row by id, or ``None``."""
     return conn.execute(

@@ -12,6 +12,17 @@ def find_by_dedup_key(conn, dedup_key):
     ).fetchone()
 
 
+def find_by_linkedin_url(conn, url):
+    """Return a person for an exact (normalized) LinkedIn profile URL, or ``None``."""
+    normalized = normalize_linkedin_url(url)
+    if not normalized:
+        return None
+    return conn.execute(
+        "SELECT id, name FROM people WHERE linkedin_url_normalized = ?",
+        (normalized,),
+    ).fetchone()
+
+
 def find_dnc_by_email(conn, email):
     """Return people with this email who are flagged Do Not Contact.
 
