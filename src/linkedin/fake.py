@@ -80,8 +80,15 @@ class FakeLinkedInClient(LinkedInClient):
             "conversation_id": conversation_id,
             "direction": "outbound",
             "content": text,
+            "sent_at": "2026-12-04T12:00:00+00:00",
         }
         self._sent_messages.append(message)
+        # The message lands in the conversation, exactly like LinkedIn: a
+        # later read-back of this thread observes it (delivery verification).
+        for conversation in self._conversations:
+            if conversation["conversation_id"] == conversation_id:
+                conversation["messages"].append(dict(message))
+                break
         return dict(message)
 
 
