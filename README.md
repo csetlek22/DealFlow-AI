@@ -17,10 +17,12 @@ The application has two cooperating surfaces:
 > (`dealflow.db`). Notion is an optional, one-time read-only import source, not a
 > runtime dependency. See ADR-002.
 
-> **Manual LinkedIn boundary:** DealFlow AI never automates LinkedIn. There is
-> no scraping, browser automation, unofficial API, or session sharing. A
-> user-initiated static export can be imported, but that is **not** a live sync.
-> See ADR-001.
+> **Staged LinkedIn boundary:** LinkedIn access advances only through explicit
+> stages — a local mock first, then real LinkedIn read-only, then
+> human-approved writes, then (gated) unattended execution. At every stage:
+> no stealth, no CAPTCHA bypass, no restriction or limit evasion, and no
+> unattended writes yet. A user-initiated static export can be imported, but
+> that is **not** a live sync. See ADR-003 (supersedes ADR-001).
 
 ## What it does
 
@@ -42,8 +44,10 @@ The application has two cooperating surfaces:
   graph interrupts before the human-approval stage; conversation copilot drafts
   are display-only. CRM writes and email sends happen only when you explicitly
   click the button after approval.
-- **No LinkedIn automation.** The boundary is architectural, not advisory
-  (ADR-001).
+- **Staged LinkedIn boundary.** Automation is earned stage by stage (mock →
+  real read-only → human-approved writes → gated unattended), and the
+  forbidden list — stealth, CAPTCHA bypass, evasion — never relaxes
+  (ADR-003).
 - **Honest provenance.** Contact data comes from user entry, permitted
   enrichment, or the user's own export. AI-authored content is labelled as such
   and is never presented as a customer statement.
@@ -115,7 +119,8 @@ app and delete the file(s) you want to rebuild.
 1. **Ideas / Playbooks** — define what you are selling and who you target.
 2. **Prospects** — review organizations and people, deduplicated against the CRM.
 3. **Outreach Queue** — generate and copy invitation notes, then record
-   "invitation sent". LinkedIn actions stay manual.
+   "invitation sent". LinkedIn actions stay manual in the current stage
+   (stage 1, mock — see ADR-003).
 4. **Acceptance gate** — post-acceptance messaging unlocks only when a
    personalized invitation was recorded as sent, its note is non-empty,
    acceptance was manually verified (who, when, method), and the contact is not
@@ -170,7 +175,7 @@ Lead-Getter/
 ├── docs/
 │   ├── architecture/           # ARCHITECTURE.md, DATA_MODEL.md, MIGRATIONS.md
 │   ├── specs/                  # Acceptance criteria, tickets, state machine, copilot, evidence
-│   └── adr/                    # 0001 LinkedIn manual boundary, 0002 local-first SQLite
+│   └── adr/                    # 0001 manual boundary (superseded), 0002 local-first SQLite, 0003 staged LinkedIn boundary
 ├── .env_example
 ├── pyproject.toml
 └── README.md
@@ -220,7 +225,8 @@ or real SMTP are used.
 - `docs/specs/CONNECTION_STATE_MACHINE.md` — prospect states and transitions.
 - `docs/specs/CONVERSATION_COPILOT.md` — evidence extraction and drafting rules.
 - `docs/specs/EVIDENCE_MODEL.md` — evidence classes, provenance, and confidence.
-- `docs/adr/0001-linkedin-manual-boundary.md` — why LinkedIn stays manual.
+- `docs/adr/0003-linkedin-staged-boundary.md` — the staged LinkedIn boundary
+  (supersedes ADR-001, `docs/adr/0001-linkedin-manual-boundary.md`).
 - `docs/adr/0002-local-first-sqlite.md` — why SQLite is the system of record.
 - `GLOSSARY.md` — shared domain vocabulary.
 
@@ -229,7 +235,9 @@ or real SMTP are used.
 - Research is web-grounded, but AI output can still be wrong; verify names,
   titles, emails, and claims before outreach.
 - Email sending uses SMTP/Gmail and requires sender credentials.
-- There is no live LinkedIn synchronization. The only permitted LinkedIn data
-  path is a user-initiated export/import.
+- There is no live LinkedIn access yet: the Daily Run cycle runs on a local
+  mock (stage 1 of ADR-003). Real LinkedIn begins read-only, behind a separate
+  explicit go decision. The only current LinkedIn data path is a
+  user-initiated export/import.
 - The legacy pipeline writes LangGraph checkpoints to `state.db`; all new
   application data belongs in `dealflow.db`.

@@ -25,7 +25,9 @@ ready for an agent.
   different ideas remain possible.
 - **LinkedIn sync:** no officially authorized API exists for a standard Premium
   account (ADR-001). T8's LinkedIn-export import is user-initiated parsing only;
-  no live connector may be built without approval.
+  no live connector may be built without approval. Superseded in part by
+  ADR-003: live access proceeds only through the staged boundary (mock → real
+  read-only → human-approved writes → gated unattended).
 
 ## T0 — Baseline repair and test harness ✅ (complete)
 

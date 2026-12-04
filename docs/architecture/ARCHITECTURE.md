@@ -164,10 +164,12 @@ LinkedIn Premium personal account to automatically sync connection status or rea
 - **Compliance API**: for regulated organizations archiving communications; not
   applicable to a solo founder.
 
-**Consequence:** compliant automatic sync is unavailable. The manual-workflow
-boundary (ADR-001) remains the architecture: the human records "invitation sent" /
-"accepted" / "message delivered" and pastes/imports messages. Realistic
-alternatives are user-initiated CSV/LinkedIn-export import (already permitted) and,
-optionally, Sales Navigator CRM Sync if the user upgrades. No LinkedIn connector
-may be implemented until explicitly approved. See
-`docs/adr/0001-linkedin-manual-boundary.md`.
+**Consequence:** compliant automatic sync is unavailable. The staged LinkedIn
+boundary (ADR-003, supersedes ADR-001) remains the architecture: LinkedIn
+access advances only mock → real read-only → human-approved writes → gated
+unattended, with no stealth, CAPTCHA bypass, or evasion at any stage. Until
+those stages are entered by explicit operator decision, the human records
+"invitation sent" / "accepted" / "message delivered" and pastes/imports
+messages; the only current LinkedIn data path is user-initiated
+CSV/LinkedIn-export import. Optionally, Sales Navigator CRM Sync if the user
+upgrades. See `docs/adr/0003-linkedin-staged-boundary.md`.

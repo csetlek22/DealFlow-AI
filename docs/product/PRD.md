@@ -5,12 +5,14 @@
 Evolve DealFlow AI from a single-shot B2B lead-sourcing pipeline into a
 single-user **AI Customer Discovery OS**: a workspace for validating multiple B2B
 startup ideas in parallel, discovering and qualifying prospects, running a
-**manual** LinkedIn outreach workflow, and extracting structured evidence from
-conversations.
+**human-supervised** LinkedIn outreach workflow, and extracting structured
+evidence from conversations.
 
 This is a **customer-discovery product**, not a bulk-messaging bot. The system
-never automates LinkedIn actions; it generates copy and records what the human
-does.
+advances LinkedIn automation only through the staged boundary (ADR-003): mock
+first, then real LinkedIn read-only, then human-approved writes, then gated
+unattended execution — generating copy, staging writes, and recording what the
+human approves.
 
 ## 2. Problem
 
@@ -43,7 +45,8 @@ conversation/evidence capture, and no cross-idea validation view.
 
 ## 4. Non-goals
 
-- No LinkedIn scraping, browser automation, or automated search/messages/invites.
+- No LinkedIn stealth, CAPTCHA bypass, or restriction/limit evasion — at any
+  stage (ADR-003). No unattended LinkedIn writes until the stage-4 gate passes.
 - No automated email blast; email sending (legacy) is kept but not a focus.
 - No multi-user, team, or permission system (single local user).
 - No market-size estimates, statistical-significance claims, or success-probability
@@ -107,10 +110,13 @@ draft, human approval).
 
 ## 8. LinkedIn safety (summary)
 
-Full rules in `docs/adr/0001-linkedin-manual-boundary.md`. In short: the app never
-clicks Send or Connect; the initial invitation note is the only pre-acceptance
-action and is sent manually; a contact enters post-acceptance messaging only after a
-recorded, non-empty personalized invitation and manually-verified acceptance.
+Full rules in `docs/adr/0003-linkedin-staged-boundary.md` (supersedes
+`docs/adr/0001-linkedin-manual-boundary.md`). In short: LinkedIn access follows
+four ordered stages — mock, then real read-only, then human-approved writes,
+then gated unattended — with no stealth, CAPTCHA bypass, or evasion at any
+stage; the initial invitation note is the only pre-acceptance action; a contact
+enters post-acceptance messaging only after a recorded, non-empty personalized
+invitation and manually-verified acceptance.
 
 ## 9. Success criteria
 
@@ -131,6 +137,9 @@ recorded, non-empty personalized invitation and manually-verified acceptance.
 - LinkedIn connection-status/conversation sync is a product requirement, but no
   officially authorized API exists for a standard Premium account (see ADR-001 and
   architecture §9). Do not implement a LinkedIn connector until approved.
+  Superseded in part by ADR-003 (2026-12-04): LinkedIn access proceeds only
+  through the staged boundary — mock, then real read-only, then human-approved
+  writes, then gated unattended.
 - Repository names (local and remote) unchanged.
 
 **Approved decisions (2026-11-26):**
