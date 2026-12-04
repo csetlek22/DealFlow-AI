@@ -44,6 +44,7 @@ EXPORT_TABLES = (
     "outreach",
     "conversation_events",
     "message_drafts",
+    "reply_drafts",
     "evidence",
     "tasks",
     "dedup_reviews",

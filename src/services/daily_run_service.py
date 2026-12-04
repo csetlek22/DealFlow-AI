@@ -6,6 +6,12 @@ interface, saves inbound replies exactly once via the existing
 ``source_event_key`` dedup, and records the run itself (start/end, status,
 phase reached, stop reason, read/write counts) in ``daily_runs``.
 
+After the reads it stages reply drafts (T20, issue #20): one structured Copilot
+call per Idea bundles that Idea's stored conversations, and the resulting
+drafts are staged versioned in ``reply_drafts``, grouped per Idea in the
+run's output. Staging is reads + staging-table writes only — nothing is ever
+sent (ADR-003, mock stage).
+
 Hard-stop scaffolding is active from the first slice: the configurable read
 cap stops the run, and every stop is logged with phase, reason, and time
 (also persisted on the run record). This is the mock stage of the staged
@@ -13,8 +19,11 @@ boundary (ADR-003): the injected client is an in-process fake; no real
 LinkedIn is touched.
 """
 
+from agents import conversation_copilot as copilot
+from config import ConfigError
 from logging_config import get_logger
-from services import conversation_service
+from services import conversation_service, reply_draft_service
+from storage.repositories import ideas as ideas_repo
 from storage.ids import now_iso
 from storage.repositories import audit as audit_repo
 from storage.repositories import daily_runs as daily_runs_repo
@@ -29,6 +38,7 @@ PHASE_SESSION = "session"
 PHASE_READ_CONVERSATIONS = "read-conversations"
 PHASE_READ_MESSAGES = "read-messages"
 PHASE_SAVE = "save"
+PHASE_DRAFT = "draft"
 PHASE_COMPLETE = "complete"
 
 REASON_READ_CAP = "read-cap-reached"
@@ -53,13 +63,19 @@ def list_runs(conn):
     return daily_runs_repo.list_runs(conn)
 
 
-def run_daily(conn, *, client, read_cap=DEFAULT_READ_CAP, actor="user"):
-    """Execute one Daily Run and return its stored run record.
+def run_daily(conn, *, client, read_cap=DEFAULT_READ_CAP, model=None, actor="user"):
+    """Execute one Daily Run and return its run output.
 
-    Reads go through ``client`` only; every write goes through
-    ``conversation_service`` inside its own transaction (idempotent by
-    ``source_event_key``). The run record is created before any read and
-    finalized on completion, hard stop, or failure.
+    Reads go through ``client`` only; every write goes through a service
+    inside its own transaction (idempotent by ``source_event_key``). The run
+    record is created before any read and finalized on completion, hard stop,
+    or failure.
+
+    The return value is the run record plus the staging output: ``drafts``
+    (staged reply drafts grouped per Idea, processing order),
+    ``draft_errors`` (per-Idea staging failure reasons), and ``draft_error``
+    (a global reason such as missing LLM credentials that skipped the pass).
+    Staging never performs an outbound action.
     """
     if read_cap < 1:
         raise ValueError(f"read_cap must be >= 1; got {read_cap!r}")
@@ -81,6 +97,9 @@ def run_daily(conn, *, client, read_cap=DEFAULT_READ_CAP, actor="user"):
     stop_reason = None
     stop_phase = None
     status = STATUS_COMPLETED
+    drafts_by_idea = {}
+    draft_errors = {}
+    draft_error = None
 
     try:
         session = client.session_status()
@@ -134,6 +153,14 @@ def run_daily(conn, *, client, read_cap=DEFAULT_READ_CAP, actor="user"):
             phase = stop_phase
             _log_hard_stop(run["id"], phase=phase, reason=stop_reason)
         else:
+            # Draft phase: one structured Copilot call per Idea, staging only.
+            # Hard stops (cap/session) never reach it; a stopped run stops
+            # before anything is drafted.
+            phase = PHASE_DRAFT
+            drafts_by_idea, draft_errors, draft_error = _stage_reply_drafts(
+                conn, run_id=run["id"], model=model, actor=actor
+            )
+            write_count += sum(len(v) for v in drafts_by_idea.values())
             phase = PHASE_COMPLETE
     except _HardStop as stop:
         status = STATUS_STOPPED
@@ -185,7 +212,62 @@ def run_daily(conn, *, client, read_cap=DEFAULT_READ_CAP, actor="user"):
             "at": now_iso(),
         },
     )
-    return run
+    return _output(
+        run, drafts=drafts_by_idea, draft_errors=draft_errors, draft_error=draft_error
+    )
+
+
+def _output(run, *, drafts, draft_errors, draft_error):
+    """Attach the staging output (grouped per Idea) to the run record."""
+    return {
+        **dict(run),
+        "drafts": drafts,
+        "draft_errors": draft_errors,
+        "draft_error": draft_error,
+    }
+
+
+def _stage_reply_drafts(conn, *, run_id, model, actor):
+    """Walk the active Ideas sequentially: one call per Idea, staging only.
+
+    Returns ``(drafts_by_idea, draft_errors, draft_error)``: staged drafts
+    grouped per Idea in processing order, a per-Idea reason for each failed
+    staging pass (malformed output stages nothing for that Idea), and a
+    global reason that skipped the whole pass (missing LLM credentials).
+    """
+    if not _has_staging_work(conn):
+        return {}, {}, None
+    try:
+        model = copilot.resolve_model(model)
+    except ConfigError:
+        logger.warning(
+            "reply drafting skipped: LLM credentials missing",
+            extra={"run_id": run_id, "at": now_iso()},
+        )
+        return {}, {}, reply_draft_service.ERROR_MISSING_CREDENTIALS
+
+    drafts_by_idea = {}
+    errors = {}
+    for idea in ideas_repo.list_ideas(conn):
+        result = reply_draft_service.stage_idea_replies(
+            conn, run_id=run_id, idea_id=idea["id"], model=model, actor=actor
+        )
+        if result["error"]:
+            errors[idea["id"]] = result["error"]
+        elif result["drafts"]:
+            drafts_by_idea[idea["id"]] = result["drafts"]
+    return drafts_by_idea, errors, None
+
+
+def _has_staging_work(conn):
+    """True when any active Idea has a stored person-level conversation."""
+    row = conn.execute(
+        "SELECT 1 FROM conversation_events e "
+        "JOIN prospects p ON p.id = e.prospect_id "
+        "JOIN ideas i ON i.id = p.idea_id "
+        "WHERE p.person_id IS NOT NULL AND i.status = 'active' LIMIT 1"
+    ).fetchone()
+    return row is not None
 
 
 class _HardStop(Exception):

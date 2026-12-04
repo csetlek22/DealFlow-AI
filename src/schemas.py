@@ -202,3 +202,25 @@ class NextQuestion(BaseModel):
     """A single, concise next discovery question drafted by the LLM (T6)."""
 
     question: str
+
+
+class PersonReplyDraft(BaseModel):
+    """One contact's proposed next message from the per-Idea batch call (T20).
+
+    ``prospect_id`` must echo an id the prompt supplied for this Idea's
+    conversations; a blank ``message`` means the model judged no message
+    warranted (the contact is simply omitted from staging).
+    """
+
+    prospect_id: str
+    message: str = ""
+
+
+class IdeaReplyDrafts(BaseModel):
+    """Structured output of one per-Idea reply-drafting call (T20).
+
+    The whole batch must parse before anything is staged: a malformed response
+    stages nothing and is reported, never partially applied.
+    """
+
+    drafts: list[PersonReplyDraft] = Field(default_factory=list)

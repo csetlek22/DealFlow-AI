@@ -259,7 +259,13 @@ def test_attach_person_active_outreach_violation(conn):
     assert count == 1
 
 
-def test_attach_person_allows_non_active_across_ideas(conn):
+def test_attach_person_rejects_second_idea_attachment(conn):
+    """Single-Idea rule (spec #17): a person attaches to exactly one Idea.
+
+    A second attachment is rejected even when the first attach is not in an
+    active-outreach state — the one-person-one-Idea rule is stricter than the
+    I6 unique index alone.
+    """
     idea_a = _make_idea(conn, name="Idea A")
     idea_b = _make_idea(conn, name="Idea B")
     org = _make_org(conn, name="Acme", domain="acme.com")
@@ -272,17 +278,50 @@ def test_attach_person_allows_non_active_across_ideas(conn):
         person_id=person_id,
         state="INVITE_SENT",
     )
-    result = identity_service.attach_person_to_idea(
+
+    with pytest.raises(ConcurrentOutreachViolation):
+        identity_service.attach_person_to_idea(
+            conn,
+            idea_id=idea_b,
+            organization_id=org.id,
+            person_id=person_id,
+            state="DISCOVERED",
+        )
+
+    # Nothing was written for the blocked attach.
+    count = conn.execute("SELECT COUNT(*) FROM prospects").fetchone()[0]
+    assert count == 1
+
+
+def test_attach_person_rejects_second_idea_after_terminal_state(conn):
+    """The rule holds even when the first Idea's prospect is terminal."""
+    from services import connection_service
+
+    idea_a = _make_idea(conn, name="Idea A")
+    idea_b = _make_idea(conn, name="Idea B")
+    org = _make_org(conn, name="Acme", domain="acme.com")
+    person_id, _ = _make_person(conn, name="Jane", organization_id=org.id)
+
+    first = identity_service.attach_person_to_idea(
         conn,
-        idea_id=idea_b,
+        idea_id=idea_a,
         organization_id=org.id,
         person_id=person_id,
         state="DISCOVERED",
     )
+    connection_service.record_disconnect(conn, prospect_id=first["id"])
 
-    assert result["created"] is True
+    with pytest.raises(ConcurrentOutreachViolation):
+        identity_service.attach_person_to_idea(
+            conn,
+            idea_id=idea_b,
+            organization_id=org.id,
+            person_id=person_id,
+            state="DISCOVERED",
+        )
+
     count = conn.execute("SELECT COUNT(*) FROM prospects").fetchone()[0]
-    assert count == 2
+    assert count == 1
 
 
 def test_attach_person_rejects_org_mismatch(conn):
