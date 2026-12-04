@@ -18,7 +18,7 @@ escalation rule.
 from agents import reply_drafter
 from domain import evidence as rules
 from logging_config import get_logger
-from services import idea_service
+from services import approval_service, idea_service
 from storage.ids import now_iso
 from storage.repositories import audit as audit_repo
 from storage.repositories import conversation_events as events_repo
@@ -94,6 +94,7 @@ def stage_idea_replies(conn, *, run_id, idea_id, model, actor="user"):
             wanted.setdefault(draft.prospect_id, message)
 
     staged, escalated_count = [], 0
+    blocked = []
     now = now_iso()
     try:
         for entry in batch:
@@ -105,6 +106,17 @@ def stage_idea_replies(conn, *, run_id, idea_id, model, actor="user"):
                 status, content, reason = STATUS_ESCALATED, "", entry["escalation"]
                 escalated_count += 1
             elif message:
+                # Rules gate (T21): a blocked person never becomes a pending
+                # approval. The refusal is audited below — never silent.
+                prospect = prospects_repo.get_prospect(conn, entry["prospect_id"])
+                block = (
+                    approval_service.block_reason(conn, prospect)
+                    if prospect is not None
+                    else approval_service.BLOCK_FUNNEL_STATE
+                )
+                if block is not None:
+                    blocked.append((entry["prospect_id"], block))
+                    continue
                 status, content, reason = STATUS_PROPOSED, message, None
             else:
                 continue
@@ -120,6 +132,21 @@ def stage_idea_replies(conn, *, run_id, idea_id, model, actor="user"):
                     escalation_reason=reason,
                     now=now,
                 )
+            )
+
+        for prospect_id, block in blocked:
+            audit_repo.write_audit(
+                conn,
+                actor=actor,
+                action=approval_service.ACTION_BLOCKED,
+                entity_type="prospect",
+                entity_id=prospect_id,
+                metadata={
+                    "run_id": run_id,
+                    "idea_id": idea_id,
+                    "reason": block,
+                    "at": now,
+                },
             )
 
         if staged:
