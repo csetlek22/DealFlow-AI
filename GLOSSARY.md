@@ -68,9 +68,13 @@ that blur the distinctions below.
 - **`REVIEW_REQUIRED`** — the state for an existing connection that has no recorded
   personalized-invitation workflow, so it cannot bypass the gate.
 - **Conversation** — the ordered set of messages/events with an accepted contact.
-- **Message draft** — AI-generated, human-edited text. Never sent automatically.
-- **Outreach** — the manual, human-operated LinkedIn workflow (copy, send manually,
-  record what happened). The app never clicks Send or Connect.
+- **Message draft** — AI-generated, human-edited text. Sent only after explicit
+  human approval of that specific action.
+- **Outreach** — the human-supervised LinkedIn workflow, advancing only through
+  the staged boundary: mock first, then real LinkedIn read-only, then
+  human-approved writes, then (gated) unattended execution. Stealth, CAPTCHA
+  bypass, and restriction or limit evasion are never permitted at any stage, and
+  unattended writes are not yet allowed (ADR-003).
 - **Active outreach** — a prospect whose connection state is a non-terminal
   outreach/messaging state (`INVITE_READY` … `QUALIFIED_OPPORTUNITY`). A person
   may have at most one active outreach across all ideas at a time (cross-idea

@@ -1,6 +1,9 @@
 # ADR-001 — LinkedIn Manual Boundary
 
-**Status:** Accepted
+**Status:** Superseded by ADR-003 (`0003-linkedin-staged-boundary.md`) on 2026-12-04 —
+the absolute "never automate" rule is replaced by the staged boundary. The
+acceptance gate, data-provenance rules, and API feasibility findings below remain
+in force unless a later ADR says otherwise.
 **Date:** 2026-11-20
 
 ## Context
@@ -99,6 +102,8 @@ served by any officially authorized API on a standard LinkedIn Premium account:
 Consequence: compliant automatic sync is unavailable. The manual boundary below
 remains the only compliant mechanism; user-initiated CSV/export import (already
 permitted) is the realistic data path. No connector is implemented until approved.
+(At the time of this decision — later superseded in part by ADR-003's staged
+boundary.)
 
 ## Scope
 

@@ -383,16 +383,18 @@ key; ambiguous (non-exact) person matching is not claimed and is tracked in T8
 
 Writes happen only on **user-initiated actions**: approving a lead, recording
 "invitation sent", verifying acceptance, pasting/importing a message, marking a
-task done, or archiving. There is no background polling and no automatic
-LinkedIn read/write (ADR-001). Reads happen at the start of discovery (dedup)
+task done, or archiving. There is no background polling, and no LinkedIn
+read/write outside the staged boundary (ADR-003; currently stage 1, mock).
+Reads happen at the start of discovery (dedup)
 and at the start of each daily Run (state recovery). This is a single local
 SQLite file with no remote rate limit to budget against.
 
 ## Daily Run state recovery (no duplication)
 
 The "daily Run" is a user-initiated orchestration over a chosen active idea and
-its current playbook version — **not** an implemented LinkedIn automation, and
-not a data-migration step.
+its current playbook version — **not yet** a real LinkedIn automation (LinkedIn
+access runs only under the staged boundary, ADR-003, currently stage 1 mock),
+and not a data-migration step.
 
 1. Read active `ideas` and each idea's latest `playbooks` version.
 2. For those ideas, read `prospects` joined to `outreach`, the latest
