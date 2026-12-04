@@ -41,6 +41,19 @@ def find_by_person(conn, person_id):
     ).fetchone()
 
 
+def list_by_person(conn, person_id):
+    """Return every prospect row for the person across all ideas (oldest first).
+
+    The one-person-one-Idea guard needs the full set: the I6 unique index only
+    constrains active-outreach states, so more than one row may exist.
+    """
+    return conn.execute(
+        "SELECT id, idea_id, organization_id, person_id, state FROM prospects "
+        "WHERE person_id = ? ORDER BY created_at ASC",
+        (person_id,),
+    ).fetchall()
+
+
 def get_prospect(conn, prospect_id):
     """Return a prospect row by id, or ``None``."""
     return conn.execute(

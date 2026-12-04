@@ -383,7 +383,13 @@ def test_acceptance_blocked_by_archived_idea(conn):
 # --- cross-idea uniqueness (I6) ---
 
 
-def test_cross_idea_uniqueness_after_acceptance_and_after_terminal(conn):
+def test_single_idea_rule_rejects_second_attachment_across_lifecycle(conn):
+    """One person, one Idea (spec #17 US17): no second attach, ever.
+
+    The rule is enforced at attach time regardless of the first prospect's
+    state — including after it reaches a terminal state — so a person can never
+    hold prospects on two Ideas.
+    """
     idea_a = idea_service.create_idea(conn, name="Idea A")
     idea_b = idea_service.create_idea(conn, name="Idea B")
     org = identity_service.add_organization(conn, name="Acme", domain="acme.com")
@@ -406,26 +412,34 @@ def test_cross_idea_uniqueness_after_acceptance_and_after_terminal(conn):
         conn, prospect_id=a["id"], accepted_by="user", acceptance_method="manual"
     )
 
-    # Person is in an active (accepted) outreach in idea A; a second active
-    # outreach in idea B is rejected.
-    b = identity_service.attach_person_to_idea(
-        conn,
-        idea_id=idea_b,
-        organization_id=org.id,
-        person_id=person_id,
-        state="QUALIFIED",
-    )
+    # Active (accepted) outreach in idea A: a second attach in idea B is
+    # rejected before any outreach work happens.
     with pytest.raises(ConcurrentOutreachViolation):
-        outreach_service.save_note(
-            conn, prospect_id=b["id"], note="Hello", language="en"
+        identity_service.attach_person_to_idea(
+            conn,
+            idea_id=idea_b,
+            organization_id=org.id,
+            person_id=person_id,
+            state="QUALIFIED",
         )
 
-    # Once idea A's campaign is terminal, a new campaign in idea B is allowed.
+    # Still rejected once idea A's campaign is terminal: the rule is about the
+    # person's Idea membership, not the outreach state.
     connection_service.record_disconnect(conn, prospect_id=a["id"])
-    outreach_service.save_note(
-        conn, prospect_id=b["id"], note="Hello", language="en"
-    )
-    assert _state(conn, b["id"]) == "INVITE_READY"
+    with pytest.raises(ConcurrentOutreachViolation):
+        identity_service.attach_person_to_idea(
+            conn,
+            idea_id=idea_b,
+            organization_id=org.id,
+            person_id=person_id,
+            state="QUALIFIED",
+        )
+
+    # Nothing was written for either blocked attach.
+    count = conn.execute(
+        "SELECT COUNT(*) FROM prospects WHERE person_id = ?", (person_id,)
+    ).fetchone()[0]
+    assert count == 1
 
 
 # --- no automated send path ---

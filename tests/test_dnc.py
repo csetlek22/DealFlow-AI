@@ -181,15 +181,23 @@ def test_dnc_blocks_attach_in_active_state(conn):
 
 
 def test_dnc_allows_attach_in_pre_outreach_state(conn):
-    person_id, _ = _make_person_and_prospect(conn, state="QUALIFIED")
+    """DNC gates active-state attaches only; a first pre-outreach attach passes.
+
+    Uses a person with no existing prospect: the one-person-one-Idea rule
+    (spec #17) rejects any *second* attach regardless of DNC, so the DNC-only
+    behavior is observed on the person's first Idea.
+    """
+    idea_id = idea_service.create_idea(conn, name="Idea")
+    org = identity_service.add_organization(conn, name="Acme", domain="acme.com")
+    person_id, _ = identity_service.add_person(
+        conn, name="Jane Doe", organization_id=org.id
+    )
     identity_service.block_person(conn, person_id=person_id)
-    org_id = people_repo.get_person(conn, person_id)["organization_id"]
-    idea_b = idea_service.create_idea(conn, name="Idea B")
 
     result = identity_service.attach_person_to_idea(
         conn,
-        idea_id=idea_b,
-        organization_id=org_id,
+        idea_id=idea_id,
+        organization_id=org.id,
         person_id=person_id,
         state="DISCOVERED",
     )

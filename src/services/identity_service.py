@@ -3,9 +3,10 @@
 Transactional orchestration over the organization, person, prospect, and
 deduplication-review repositories. Every state-changing operation writes an
 ``audit_events`` row in the same transaction as the mutation (append-only), and
-the cross-idea active-outreach invariant (I6) is enforced here — with the
-partial UNIQUE index ``idx_one_active_outreach_per_person`` as the database
-backstop — so a bare SQLite constraint error is never surfaced to the user.
+the one-person-one-Idea rule (spec #17) is enforced here via
+``guards.assert_single_idea_attach`` — with the partial UNIQUE index
+``idx_one_active_outreach_per_person`` as the database backstop — so a bare
+SQLite constraint error is never surfaced to the user.
 """
 
 import sqlite3
@@ -18,6 +19,7 @@ from domain.connection_state import (
 )
 from domain.dedup import DedupResolutionError, person_dedup_key
 from services import dnc as dnc_guard
+from services import guards
 from storage.repositories import audit as audit_repo
 from storage.repositories import dedup_reviews as dedup_reviews_repo
 from storage.repositories import ideas as ideas_repo
@@ -200,8 +202,10 @@ def attach_person_to_idea(
     LinkedIn, so a fresh invitation must not be queued: the prospect is routed
     to ``REVIEW_REQUIRED`` with reason ``existing_connection`` instead (T8).
 
-    Raises ``ConcurrentOutreachViolation`` when the person already has an active
-    (non-terminal) outreach in another idea (I6). Returns
+    Raises ``ConcurrentOutreachViolation`` when the person is already attached
+    to a different idea — the one-person-one-Idea rule (spec #17), enforced by
+    the single-Idea guard with the I6 partial unique index as the database
+    backstop. Returns
     ``{"id", "state", "created", "review_required", "review_reason"}``.
     """
     assert_attachable_state(state)
@@ -222,16 +226,14 @@ def attach_person_to_idea(
             f"{person['organization_id']}, not {organization_id}."
         )
 
+    # DNC is checked first: an active-state attach for a blocked person must
+    # report the contact ban, not the (also true) Idea-membership violation.
     if effective_state in ACTIVE_OUTREACH_STATES:
         dnc_guard.assert_person_not_dnc(conn, person_id, action="activate outreach")
-        existing = prospects_repo.find_active_outreach_for_person(
-            conn, person_id, exclude_idea_id=idea_id
-        )
-        if existing is not None:
-            raise ConcurrentOutreachViolation(
-                f"Person {person_id} already has active outreach "
-                f"in idea {existing['idea_id']}."
-            )
+
+    # One-person-one-Idea: a person attaches to exactly one Idea, whatever the
+    # state of their existing prospect row (spec #17 US17).
+    guards.assert_single_idea_attach(conn, person_id=person_id, idea_id=idea_id)
 
     try:
         result = prospects_repo.attach_person(

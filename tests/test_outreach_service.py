@@ -30,6 +30,7 @@ from services import idea_service, identity_service, outreach_service
 from storage.db import connect
 from storage.repositories import dedup_reviews as dedup_reviews_repo
 from storage.repositories import outreach as outreach_repo
+from storage.repositories import prospects as prospects_repo
 
 
 class FakeChain:
@@ -506,8 +507,10 @@ def test_save_note_blocks_conflicting_active_outreach(conn):
         person_id=person_id,
         state="INVITE_READY",
     )
-    # Person is a qualified-but-not-yet-outreach prospect in idea B.
-    second = identity_service.attach_person_to_idea(
+    # Legacy multi-attached person: the service-level one-person-one-Idea rule
+    # (spec #17) rejects this shape today, so the row is inserted directly to
+    # exercise the outreach-layer backstop guard on pre-rule data.
+    second_id = prospects_repo.insert_prospect(
         conn,
         idea_id=idea_b,
         organization_id=org.id,
@@ -517,7 +520,7 @@ def test_save_note_blocks_conflicting_active_outreach(conn):
 
     with pytest.raises(ConcurrentOutreachViolation):
         outreach_service.save_note(
-            conn, prospect_id=second["id"], note="Hello", language="en"
+            conn, prospect_id=second_id, note="Hello", language="en"
         )
 
 

@@ -45,4 +45,23 @@ def raise_concurrent_outreach_if_duplicate(exc, person_id):
         return
     raise ConcurrentOutreachViolation(
         f"Person {person_id} already has active outreach in another idea."
-    ) from exc
+    )
+
+
+def assert_single_idea_attach(conn, *, person_id, idea_id):
+    """Enforce the one-person-one-Idea rule (spec #17) on every attach.
+
+    Raises ``ConcurrentOutreachViolation`` when the person already has a
+    prospect row in a *different* idea — regardless of that prospect's state
+    (the I6 unique index only covers active-outreach states, so it is a
+    backstop here, not the rule). No-op for org-level prospects
+    (``person_id`` is ``None``) and for re-attaches within the same idea.
+    """
+    if not person_id:
+        return
+    for row in prospects_repo.list_by_person(conn, person_id):
+        if row["idea_id"] != idea_id:
+            raise ConcurrentOutreachViolation(
+                f"Person {person_id} is already attached to another idea; "
+                "the one-person-one-Idea rule allows a single Idea per person."
+            )
