@@ -60,7 +60,7 @@ def test_apply_migrations_creates_schema_and_tables(tmp_path):
     conn = open_connection(tmp_path / "dealflow.db")
     try:
         applied = apply_migrations(conn, REAL_MIGRATIONS)
-        assert applied == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], applied
+        assert applied == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], applied
         assert _table_names(conn) == APP_TABLES | {"schema_migrations"}
         versions = [
             row["version"]
@@ -68,7 +68,7 @@ def test_apply_migrations_creates_schema_and_tables(tmp_path):
                 "SELECT version FROM schema_migrations ORDER BY version"
             )
         ]
-        assert versions == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        assert versions == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     finally:
         conn.close()
 
@@ -88,6 +88,35 @@ def test_migration_0004_adds_conversation_source_event_key(tmp_path):
             "SELECT name FROM sqlite_master WHERE type = 'index'"
         ).fetchall()
         assert "idx_conversation_event_source_key" in {i["name"] for i in indexes}
+    finally:
+        conn.close()
+
+
+def test_migration_0011_adds_send_states_to_reply_drafts(tmp_path):
+    conn = open_connection(tmp_path / "dealflow.db")
+    try:
+        apply_migrations(conn, REAL_MIGRATIONS)
+        # The rebuilt CHECK accepts the three execution states (0011).
+        for status in ("sending", "sent", "uncertain"):
+            row = conn.execute(
+                "SELECT sql FROM sqlite_master "
+                "WHERE type = 'table' AND name = 'reply_drafts'"
+            ).fetchone()
+            assert status in row["sql"]
+        # The approval columns and the three indexes survived the rebuild.
+        cols = {
+            r["name"]
+            for r in conn.execute("PRAGMA table_info(reply_drafts)").fetchall()
+        }
+        assert {"approved_at", "status", "draft_version"} <= cols
+        indexes = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index'"
+        ).fetchall()
+        assert {
+            "idx_reply_drafts_latest",
+            "idx_reply_drafts_run",
+            "idx_reply_drafts_idea",
+        } <= {i["name"] for i in indexes}
     finally:
         conn.close()
 
@@ -250,12 +279,12 @@ def test_migration_0006_preserves_existing_evidence_as_null(tmp_path):
 def test_apply_migrations_is_idempotent(tmp_path):
     conn = open_connection(tmp_path / "dealflow.db")
     try:
-        assert apply_migrations(conn, REAL_MIGRATIONS) == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        assert apply_migrations(conn, REAL_MIGRATIONS) == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
         assert apply_migrations(conn, REAL_MIGRATIONS) == []
         count = conn.execute(
             "SELECT COUNT(*) FROM schema_migrations"
         ).fetchone()[0]
-        assert count == 10
+        assert count == 11
     finally:
         conn.close()
 
@@ -407,7 +436,7 @@ def test_backup_created_when_backup_dir_provided(tmp_path):
     try:
         apply_migrations(conn, REAL_MIGRATIONS, backup_dir=backup_dir)
         backups = list(backup_dir.glob("*.db"))
-        assert len(backups) == 10, backups
+        assert len(backups) == 11, backups
     finally:
         conn.close()
 

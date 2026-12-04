@@ -12,6 +12,13 @@ drafts are staged versioned in ``reply_drafts``, grouped per Idea in the
 run's output. Staging is reads + staging-table writes only — nothing is ever
 sent (ADR-003, mock stage).
 
+Before staging, the run executes the operator-approved drafts (T22, issue
+#22): one at a time through the client, each verified by reading the same
+conversation back in the same run — only an observed match counts as sent,
+anything else lands as ``uncertain`` and is never retried (see
+``send_service``). Approved sends run before staging so an approval can
+never be superseded by a fresh draft in the same run.
+
 Hard-stop scaffolding is active from the first slice: the configurable read
 cap stops the run, and every stop is logged with phase, reason, and time
 (also persisted on the run record). This is the mock stage of the staged
@@ -22,7 +29,12 @@ LinkedIn is touched.
 from agents import conversation_copilot as copilot
 from config import ConfigError
 from logging_config import get_logger
-from services import approval_service, conversation_service, reply_draft_service
+from services import (
+    approval_service,
+    conversation_service,
+    reply_draft_service,
+    send_service,
+)
 from storage.repositories import ideas as ideas_repo
 from storage.ids import now_iso
 from storage.repositories import audit as audit_repo
@@ -39,6 +51,7 @@ PHASE_SESSION = "session"
 PHASE_READ_CONVERSATIONS = "read-conversations"
 PHASE_READ_MESSAGES = "read-messages"
 PHASE_SAVE = "save"
+PHASE_SEND = "send"
 PHASE_DRAFT = "draft"
 PHASE_COMPLETE = "complete"
 
@@ -89,9 +102,11 @@ def run_daily(
 
     The return value is the run record plus the staging output: ``drafts``
     (staged reply drafts grouped per Idea, processing order),
-    ``draft_errors`` (per-Idea staging failure reasons), and ``draft_error``
-    (a global reason such as missing LLM credentials that skipped the pass).
-    Staging never performs an outbound action.
+    ``draft_errors`` (per-Idea staging failure reasons), ``draft_error``
+    (a global reason such as missing LLM credentials that skipped the pass),
+    and the execution outcome: ``sent`` (approved drafts whose delivery was
+    confirmed by reading the conversation back) and ``uncertain`` (sends that
+    failed or were never observed — operator resolution, never retried).
     """
     if read_cap < 1:
         raise ValueError(f"read_cap must be >= 1; got {read_cap!r}")
@@ -112,6 +127,9 @@ def run_daily(
     # T21 (spec #17 US20): approvals past their TTL revert to pending before
     # this run could treat them as executable.
     approval_service.expire_stale(conn, actor=actor)
+    # A send interrupted by a crash is never re-executed: strand it as
+    # uncertain for the operator before this run executes anything.
+    send_service.recover_in_flight(conn, actor=actor)
 
     phase = PHASE_SESSION
     read_count = 0
@@ -122,6 +140,8 @@ def run_daily(
     drafts_by_idea = {}
     draft_errors = {}
     draft_error = None
+    sent_ids = []
+    uncertain_ids = []
 
     try:
         session = client.session_status()
@@ -175,6 +195,29 @@ def run_daily(
                 )
                 if result["created"]:
                     write_count += 1
+
+        # Execute the operator-approved sends (T22): one at a time, each
+        # verified by reading the conversation back in this same run. Runs
+        # before staging so an approval is never superseded in-flight.
+        if stop_reason is None:
+            phase = PHASE_SEND
+            result = send_service.execute_approved(
+                conn,
+                client=client,
+                conversations=conversations,
+                run_id=run["id"],
+                write_budget=write_cap - write_count,
+                actor=actor,
+            )
+            read_count += result["reads"]
+            write_count += result["writes"]
+            sent_ids = result["sent"]
+            uncertain_ids = result["uncertain"]
+            if result["cap_hit"]:
+                # Approved work remains and the write budget is gone: the
+                # cap is a hard stop — logged with phase and reason below.
+                stop_reason = REASON_WRITE_CAP
+                stop_phase = phase
 
         if stop_reason is not None:
             status = STATUS_STOPPED
@@ -252,17 +295,24 @@ def run_daily(
         },
     )
     return _output(
-        run, drafts=drafts_by_idea, draft_errors=draft_errors, draft_error=draft_error
+        run,
+        drafts=drafts_by_idea,
+        draft_errors=draft_errors,
+        draft_error=draft_error,
+        sent=sent_ids,
+        uncertain=uncertain_ids,
     )
 
 
-def _output(run, *, drafts, draft_errors, draft_error):
-    """Attach the staging output (grouped per Idea) to the run record."""
+def _output(run, *, drafts, draft_errors, draft_error, sent=None, uncertain=None):
+    """Attach the staging + send output to the run record."""
     return {
         **dict(run),
         "drafts": drafts,
         "draft_errors": draft_errors,
         "draft_error": draft_error,
+        "sent": list(sent or []),
+        "uncertain": list(uncertain or []),
     }
 
 

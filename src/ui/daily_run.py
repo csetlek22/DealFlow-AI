@@ -1,21 +1,24 @@
-"""Daily Run UI (T19, issue #19): trigger + run history + approval review (T21).
+"""Daily Run UI (T19, issue #19): trigger + run history + approval review (T21)
++ uncertain sends (T22).
 
-Thin over ``services.daily_run_service`` and ``services.approval_service``:
-the page only triggers one run against the in-process fake client (mock stage,
-ADR-003), renders the stored run records — status, phase, stop reason,
-read/write counts — and holds the operator's approval review queue: one
-decision (approve / reject / expire / edit) per staged draft, with the full
-per-person context on screen. Every mutation goes through the service layer,
-which owns the run record, the dedup, the reply-draft lifecycle, and the
-audit trail. Approving records an operator decision only; this page performs
-no outbound action.
+Thin over ``services.daily_run_service``, ``services.approval_service`` and
+``services.send_service``: the page triggers one run against the in-process
+fake client (mock stage, ADR-003), renders the stored run records — status,
+phase, stop reason, read/write counts — and holds the operator's approval
+review queue: one decision (approve / reject / expire / edit) per staged
+draft, with the full per-person context on screen. A run executes approved
+sends one at a time and proves delivery by reading the conversation back;
+whatever could not be confirmed (``uncertain``) is listed here for the
+operator — never retried automatically. Every mutation goes through the
+service layer, which owns the run record, the dedup, the reply-draft
+lifecycle, and the audit trail.
 """
 
 import streamlit as st
 
 from domain.connection_state import InvalidTransition
 from linkedin.fake import FakeLinkedInClient
-from services import approval_service, daily_run_service
+from services import approval_service, daily_run_service, send_service
 from storage.db import connect
 
 TRIGGER_LABEL = "Start Daily Run"
@@ -24,6 +27,7 @@ REJECT_LABEL = "Reject"
 EXPIRE_LABEL = "Expire"
 EDIT_LABEL = "Save edit"
 BULK_APPROVE_LABEL = "Approve all pending"
+UNCERTAIN_HEADER = "Uncertain sends"
 
 
 def render():
@@ -31,8 +35,8 @@ def render():
     st.title("▶️ Daily Run")
     st.caption(
         "Read the mock LinkedIn inbox once, save new replies without "
-        "duplication, and record what the run did. Nothing is sent "
-        "automatically."
+        "duplication, execute your approved sends, and record what the "
+        "run did. Nothing is sent without your approval."
     )
 
     conn = connect()
@@ -54,6 +58,7 @@ def render():
                 )
 
         _render_approvals(conn)
+        _render_uncertain(conn)
 
         st.subheader("Run history")
         runs = daily_run_service.list_runs(conn)
@@ -151,3 +156,33 @@ def _decide(operation):
         return False
     st.rerun()
     return True
+
+
+def _render_uncertain(conn):
+    """Sends the run could not confirm: full context, human resolution only."""
+    st.subheader(UNCERTAIN_HEADER)
+    st.caption(
+        "Delivery could not be confirmed by reading the conversation back. "
+        "These are never retried automatically; each one needs the "
+        "operator's resolution."
+    )
+    uncertain = send_service.list_uncertain(conn)
+    if not uncertain:
+        st.caption("No uncertain sends.")
+        return
+    import pandas as pd
+
+    st.dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "Person": row["person_name"] or "",
+                    "Idea": row["idea_name"],
+                    "Content": row["content"],
+                    "Detected": row["updated_at"],
+                }
+                for row in uncertain
+            ]
+        ),
+        use_container_width=True,
+    )
