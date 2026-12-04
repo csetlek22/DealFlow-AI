@@ -18,7 +18,14 @@ sys.path.insert(0, str(SRC))
 
 from linkedin.fake import FakeLinkedInClient
 from schemas import IdeaReplyDrafts, PersonReplyDraft
-from services import conversation_service, daily_run_service, idea_service, identity_service
+from services import (
+    connection_service,
+    conversation_service,
+    daily_run_service,
+    idea_service,
+    identity_service,
+    outreach_service,
+)
 from storage.db import connect
 
 
@@ -79,7 +86,27 @@ def _seed(conn, *, name, profile_url, domain, idea_name="Idea"):
         person_id=person_id,
         state="INVITE_READY",
     )
-    return idea_id, result["id"]
+    prospect_id = result["id"]
+    _to_message_ready(conn, prospect_id)
+    return idea_id, prospect_id
+
+
+def _to_message_ready(conn, prospect_id):
+    """Drive a prospect to MESSAGE_READY through the real services.
+
+    The rules gate (T21) only lets a draft become a pending approval where the
+    funnel records outbound: note -> invitation -> acceptance -> message-ready.
+    """
+    outreach_service.save_note(
+        conn, prospect_id=prospect_id, note="Hello there", language="en"
+    )
+    outreach_service.record_invitation_sent(
+        conn, prospect_id=prospect_id, sent_by="alice"
+    )
+    connection_service.record_acceptance(
+        conn, prospect_id=prospect_id, accepted_by="user", acceptance_method="manual"
+    )
+    connection_service.mark_message_ready(conn, prospect_id=prospect_id)
 
 
 def _batch(*drafts):
@@ -336,6 +363,7 @@ def test_new_person_attached_between_runs_is_picked_up_next_run(conn):
     john_prospect = conn.execute(
         "SELECT id FROM prospects WHERE person_id = ?", (person_id,)
     ).fetchone()["id"]
+    _to_message_ready(conn, john_prospect)
     model.push(_batch((john_prospect, "What prompted you to look?")))
 
     second = daily_run_service.run_daily(

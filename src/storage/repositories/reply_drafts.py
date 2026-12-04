@@ -12,7 +12,7 @@ from storage.ids import new_ulid, now_iso
 
 _COLUMNS = (
     "id, run_id, idea_id, prospect_id, content, language, draft_version, "
-    "is_latest, status, escalation_reason, created_at, updated_at"
+    "is_latest, status, escalation_reason, approved_at, created_at, updated_at"
 )
 
 
@@ -85,6 +85,26 @@ def list_by_run(conn, run_id):
         "ORDER BY created_at ASC, id ASC",
         (run_id,),
     ).fetchall()
+
+
+def get_draft(conn, draft_id):
+    """Return one draft by id, or ``None``."""
+    return conn.execute(
+        f"SELECT {_COLUMNS} FROM reply_drafts WHERE id = ?", (draft_id,)
+    ).fetchone()
+
+
+def set_status(conn, draft_id, *, status, now=None, approved_at=None):
+    """Transition a draft's lifecycle status (T21 approval flow).
+
+    ``approved_at`` stamps the approval instant (``None`` clears it, e.g. an
+    approval reverting to pending after its TTL). ``updated_at`` always moves.
+    """
+    conn.execute(
+        "UPDATE reply_drafts SET status = ?, approved_at = ?, updated_at = ? "
+        "WHERE id = ?",
+        (status, approved_at, now or now_iso(), draft_id),
+    )
 
 
 def list_latest(conn):

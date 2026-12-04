@@ -22,7 +22,7 @@ LinkedIn is touched.
 from agents import conversation_copilot as copilot
 from config import ConfigError
 from logging_config import get_logger
-from services import conversation_service, reply_draft_service
+from services import approval_service, conversation_service, reply_draft_service
 from storage.repositories import ideas as ideas_repo
 from storage.ids import now_iso
 from storage.repositories import audit as audit_repo
@@ -33,6 +33,7 @@ from storage.repositories import prospects as prospects_repo
 logger = get_logger(__name__)
 
 DEFAULT_READ_CAP = 50
+DEFAULT_WRITE_CAP = 10
 
 PHASE_SESSION = "session"
 PHASE_READ_CONVERSATIONS = "read-conversations"
@@ -42,6 +43,7 @@ PHASE_DRAFT = "draft"
 PHASE_COMPLETE = "complete"
 
 REASON_READ_CAP = "read-cap-reached"
+REASON_WRITE_CAP = "write-cap-reached"
 REASON_SESSION_NOT_AUTHENTICATED = "session-not-authenticated"
 
 STATUS_COMPLETED = "completed"
@@ -63,13 +65,27 @@ def list_runs(conn):
     return daily_runs_repo.list_runs(conn)
 
 
-def run_daily(conn, *, client, read_cap=DEFAULT_READ_CAP, model=None, actor="user"):
+def run_daily(
+    conn,
+    *,
+    client,
+    read_cap=DEFAULT_READ_CAP,
+    write_cap=DEFAULT_WRITE_CAP,
+    model=None,
+    actor="user",
+):
     """Execute one Daily Run and return its run output.
 
     Reads go through ``client`` only; every write goes through a service
     inside its own transaction (idempotent by ``source_event_key``). The run
     record is created before any read and finalized on completion, hard stop,
     or failure.
+
+    ``write_cap`` bounds every write of one run — saved replies and staged
+    drafts both count — and hard-stops the run when the budget is exhausted
+    while work remains (a stop reason of ``write-cap-reached``). The
+    browser-backed client keeps its own configured mutation caps as a
+    backstop; this gate bounds the application side.
 
     The return value is the run record plus the staging output: ``drafts``
     (staged reply drafts grouped per Idea, processing order),
@@ -79,6 +95,8 @@ def run_daily(conn, *, client, read_cap=DEFAULT_READ_CAP, model=None, actor="use
     """
     if read_cap < 1:
         raise ValueError(f"read_cap must be >= 1; got {read_cap!r}")
+    if write_cap < 1:
+        raise ValueError(f"write_cap must be >= 1; got {write_cap!r}")
 
     run = daily_runs_repo.create(conn, phase=PHASE_SESSION)
     audit_repo.write_audit(
@@ -90,6 +108,10 @@ def run_daily(conn, *, client, read_cap=DEFAULT_READ_CAP, model=None, actor="use
         metadata={"phase": PHASE_SESSION, "at": now_iso()},
     )
     conn.commit()
+
+    # T21 (spec #17 US20): approvals past their TTL revert to pending before
+    # this run could treat them as executable.
+    approval_service.expire_stale(conn, actor=actor)
 
     phase = PHASE_SESSION
     read_count = 0
@@ -134,6 +156,12 @@ def run_daily(conn, *, client, read_cap=DEFAULT_READ_CAP, model=None, actor="use
             for message in messages:
                 if message.get("direction") != DIRECTION_INBOUND:
                     continue
+                if write_count >= write_cap:
+                    # Write budget exhausted with a write still pending: hard
+                    # stop (mirrors the read cap's between-unit check).
+                    stop_reason = REASON_WRITE_CAP
+                    stop_phase = phase
+                    break
                 result = conversation_service.record_message(
                     conn,
                     prospect_id=prospect["id"],
@@ -157,11 +185,22 @@ def run_daily(conn, *, client, read_cap=DEFAULT_READ_CAP, model=None, actor="use
             # Hard stops (cap/session) never reach it; a stopped run stops
             # before anything is drafted.
             phase = PHASE_DRAFT
-            drafts_by_idea, draft_errors, draft_error = _stage_reply_drafts(
-                conn, run_id=run["id"], model=model, actor=actor
+            drafts_by_idea, draft_errors, draft_error, cap_hit = _stage_reply_drafts(
+                conn,
+                run_id=run["id"],
+                model=model,
+                actor=actor,
+                write_budget=write_cap - write_count,
             )
             write_count += sum(len(v) for v in drafts_by_idea.values())
-            phase = PHASE_COMPLETE
+            if cap_hit:
+                status = STATUS_STOPPED
+                stop_reason = REASON_WRITE_CAP
+                stop_phase = PHASE_DRAFT
+                phase = PHASE_DRAFT
+                _log_hard_stop(run["id"], phase=phase, reason=stop_reason)
+            else:
+                phase = PHASE_COMPLETE
     except _HardStop as stop:
         status = STATUS_STOPPED
         stop_reason = str(stop)
@@ -227,16 +266,17 @@ def _output(run, *, drafts, draft_errors, draft_error):
     }
 
 
-def _stage_reply_drafts(conn, *, run_id, model, actor):
+def _stage_reply_drafts(conn, *, run_id, model, actor, write_budget=None):
     """Walk the active Ideas sequentially: one call per Idea, staging only.
 
-    Returns ``(drafts_by_idea, draft_errors, draft_error)``: staged drafts
-    grouped per Idea in processing order, a per-Idea reason for each failed
-    staging pass (malformed output stages nothing for that Idea), and a
-    global reason that skipped the whole pass (missing LLM credentials).
+    Returns ``(drafts_by_idea, draft_errors, draft_error, cap_hit)``: staged
+    drafts grouped per Idea in processing order, a per-Idea reason for each
+    failed staging pass (malformed output stages nothing for that Idea), a
+    global reason that skipped the whole pass (missing LLM credentials), and
+    whether the write budget ran out with staging work still pending.
     """
     if not _has_staging_work(conn):
-        return {}, {}, None
+        return {}, {}, None, False
     try:
         model = copilot.resolve_model(model)
     except ConfigError:
@@ -244,11 +284,13 @@ def _stage_reply_drafts(conn, *, run_id, model, actor):
             "reply drafting skipped: LLM credentials missing",
             extra={"run_id": run_id, "at": now_iso()},
         )
-        return {}, {}, reply_draft_service.ERROR_MISSING_CREDENTIALS
+        return {}, {}, reply_draft_service.ERROR_MISSING_CREDENTIALS, False
 
     drafts_by_idea = {}
     errors = {}
     for idea in ideas_repo.list_ideas(conn):
+        if write_budget is not None and write_budget <= 0 and _has_staging_work(conn):
+            return drafts_by_idea, errors, None, True
         result = reply_draft_service.stage_idea_replies(
             conn, run_id=run_id, idea_id=idea["id"], model=model, actor=actor
         )
@@ -256,7 +298,9 @@ def _stage_reply_drafts(conn, *, run_id, model, actor):
             errors[idea["id"]] = result["error"]
         elif result["drafts"]:
             drafts_by_idea[idea["id"]] = result["drafts"]
-    return drafts_by_idea, errors, None
+            if write_budget is not None:
+                write_budget -= len(result["drafts"])
+    return drafts_by_idea, errors, None, False
 
 
 def _has_staging_work(conn):
