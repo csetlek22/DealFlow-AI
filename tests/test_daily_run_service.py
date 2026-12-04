@@ -1,0 +1,214 @@
+"""Daily Run service tests (T19, issue #19).
+
+End-to-end coverage of the tracer-bullet run against the in-process fake
+LinkedIn client and a temporary database: seeded conversations are read
+through the seven-operation interface, saved exactly once via the existing
+``source_event_key`` dedup, and the run records itself (status, phase,
+stop reason, read/write counts).
+"""
+
+import logging
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parent.parent
+SRC = REPO / "src"
+sys.path.insert(0, str(SRC))
+
+from linkedin.fake import FakeLinkedInClient
+from services import conversation_service, daily_run_service, idea_service, identity_service
+from storage.db import connect
+
+
+@pytest.fixture
+def conn(tmp_path):
+    c = connect(str(tmp_path / "dealflow.db"))
+    yield c
+    c.close()
+
+
+def _seed_prospect(conn, *, name, profile_url, domain):
+    idea_id = idea_service.create_idea(conn, name="Idea")
+    org = identity_service.add_organization(conn, name=f"{name} Inc", domain=domain)
+    person_id, _ = identity_service.add_person(
+        conn, name=name, organization_id=org.id, linkedin_url=profile_url
+    )
+    result = identity_service.attach_person_to_idea(
+        conn,
+        idea_id=idea_id,
+        organization_id=org.id,
+        person_id=person_id,
+        state="INVITE_READY",
+    )
+    return result["id"]
+
+
+def test_run_reads_seeded_conversations_and_saves_them_exactly_once(conn):
+    prospect_id = _seed_prospect(
+        conn,
+        name="Jane Doe",
+        profile_url="https://www.linkedin.com/in/jane-doe",
+        domain="janedoe.example",
+    )
+    client = FakeLinkedInClient()
+
+    run = daily_run_service.run_daily(conn, client=client)
+
+    # The run completed and recorded every phase transition it reached.
+    assert run["status"] == "completed"
+    assert run["phase"] == "complete"
+    assert run["stop_reason"] is None
+    assert run["started_at"] and run["ended_at"]
+
+    # Four messages were read across the two seeded conversations; the two
+    # inbound replies for the matched prospect were saved once each (the
+    # outbound message is not a reply). The unmatched conversation (John
+    # Smith) was skipped without creating data.
+    assert run["read_count"] == 4
+    assert run["write_count"] == 2
+
+    events = conversation_service.list_events(conn, prospect_id)
+    assert [(e["direction"], e["content"]) for e in events] == [
+        ("inbound", "Thanks for the invite — happy to chat."),
+        ("inbound", "We are five people, all engineers."),
+    ]
+    assert all(e["source"] == "daily-run" for e in events)
+    assert conn.execute("SELECT COUNT(*) FROM people").fetchone()[0] == 1
+
+    # The run record is visible in run history, newest first.
+    runs = daily_run_service.list_runs(conn)
+    assert [r["id"] for r in runs] == [run["id"]]
+    assert runs[0]["status"] == "completed"
+
+
+def test_re_run_is_idempotent_and_each_run_records_itself(conn):
+    _seed_prospect(
+        conn,
+        name="Jane Doe",
+        profile_url="https://www.linkedin.com/in/jane-doe",
+        domain="janedoe.example",
+    )
+    client = FakeLinkedInClient()
+
+    first = daily_run_service.run_daily(conn, client=client)
+    second = daily_run_service.run_daily(conn, client=client)
+
+    # The re-run reads the same messages but creates nothing new: the
+    # existing source_event_key dedup absorbs every message.
+    assert first["read_count"] == second["read_count"] == 4
+    assert first["write_count"] == 2
+    assert second["write_count"] == 0
+    assert second["status"] == "completed"
+
+    prospect_id = conn.execute("SELECT id FROM prospects LIMIT 1").fetchone()["id"]
+    events = conversation_service.list_events(conn, prospect_id)
+    assert len(events) == 2
+
+    # Both runs are in the history, each with its own record.
+    runs = daily_run_service.list_runs(conn)
+    assert {r["id"] for r in runs} == {first["id"], second["id"]}
+    assert all(r["status"] == "completed" for r in runs)
+
+
+def test_read_cap_hard_stops_with_phase_reason_and_time_logged(conn, caplog):
+    _seed_prospect(
+        conn,
+        name="Jane Doe",
+        profile_url="https://www.linkedin.com/in/jane-doe",
+        domain="janedoe.example",
+    )
+    _seed_prospect(
+        conn,
+        name="John Smith",
+        profile_url="https://www.linkedin.com/in/john-smith",
+        domain="johnsmith.example",
+    )
+    conversations = [
+        {
+            "conversation_id": "conv-1",
+            "participant_name": "Jane Doe",
+            "profile_url": "https://www.linkedin.com/in/jane-doe",
+            "messages": [
+                {
+                    "message_id": "m-1",
+                    "direction": "inbound",
+                    "content": "Hello there",
+                    "sent_at": "2026-12-01T09:00:00+00:00",
+                }
+            ],
+        },
+        {
+            "conversation_id": "conv-2",
+            "participant_name": "John Smith",
+            "profile_url": "https://www.linkedin.com/in/john-smith",
+            "messages": [
+                {
+                    "message_id": "m-2",
+                    "direction": "inbound",
+                    "content": "And hello to you",
+                    "sent_at": "2026-12-02T09:00:00+00:00",
+                }
+            ],
+        },
+    ]
+    client = FakeLinkedInClient(conversations=conversations)
+
+    with caplog.at_level(logging.WARNING, logger="services.daily_run_service"):
+        run = daily_run_service.run_daily(conn, client=client, read_cap=1)
+
+    # The run stopped at the cap: one message read, one saved, second
+    # conversation never touched.
+    assert run["status"] == "stopped"
+    assert run["stop_reason"] == "read-cap-reached"
+    assert run["phase"] == "read-messages"
+    assert run["ended_at"]
+    assert run["read_count"] == 1
+    assert run["write_count"] == 1
+    assert "messages:conv-2" not in client.read_log
+
+    # The hard stop was logged with phase, reason, and time.
+    stops = [r for r in caplog.records if r.getMessage() == "daily run hard stop"]
+    assert stops, [r.getMessage() for r in caplog.records]
+    record = stops[-1]
+    assert record.phase == "read-messages"
+    assert record.reason == "read-cap-reached"
+    assert record.at
+
+
+def test_unauthenticated_session_hard_stops_before_any_read(conn):
+    client = FakeLinkedInClient(authenticated=False)
+
+    run = daily_run_service.run_daily(conn, client=client)
+
+    assert run["status"] == "stopped"
+    assert run["stop_reason"] == "session-not-authenticated"
+    assert run["phase"] == "session"
+    assert run["ended_at"]
+    assert run["read_count"] == 0
+    assert run["write_count"] == 0
+    assert client.read_log == []
+
+
+def test_run_lifecycle_writes_audit_rows(conn):
+    _seed_prospect(
+        conn,
+        name="Jane Doe",
+        profile_url="https://www.linkedin.com/in/jane-doe",
+        domain="janedoe.example",
+    )
+    client = FakeLinkedInClient()
+
+    run = daily_run_service.run_daily(conn, client=client)
+
+    rows = conn.execute(
+        "SELECT action, entity_type, entity_id, actor FROM audit_events "
+        "WHERE entity_type = 'daily_run' ORDER BY rowid"
+    ).fetchall()
+    assert [r["action"] for r in rows] == [
+        "daily_run_started",
+        "daily_run_completed",
+    ]
+    assert all(r["entity_id"] == run["id"] for r in rows)
+    assert all(r["actor"] == "user" for r in rows)

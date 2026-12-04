@@ -30,7 +30,7 @@ DIRECTION_INBOUND = "inbound"
 DIRECTION_OUTBOUND = "outbound"
 DIRECTIONS = (DIRECTION_INBOUND, DIRECTION_OUTBOUND)
 
-SOURCES = ("manual-entry", "linkedin-export", "paste")
+SOURCES = ("manual-entry", "linkedin-export", "paste", "daily-run")
 AUTHORED_BY = ("user", "ai")
 
 
