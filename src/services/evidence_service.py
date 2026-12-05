@@ -111,6 +111,152 @@ def _draft_with_fallback(
     return top, True
 
 
+def _extract_claims(events, config, resolved_model):
+    """LLM extraction over every stored inbound reply — a failed extraction
+    falls back to no claims. Returns the canonical evidence dicts."""
+    inbound = [e for e in events if e["direction"] == "inbound"]
+    extraction_kwargs = dict(
+        problem_hypothesis=config.problem_hypothesis,
+        playbook_context=_playbook_context(config),
+        conversation_context=_transcript(events),
+    )
+    new_evidence = []
+    for event in inbound:
+        try:
+            claims = copilot.extract_evidence_from_message(
+                message_text=event["content"], model=resolved_model, **extraction_kwargs
+            )
+        except copilot.ExtractionError:
+            claims = []
+        for claim in claims:
+            cls, confidence = rules.classify_claim(
+                claim.kind, quote=claim.quote, source_text=event["content"]
+            )
+            new_evidence.append(
+                {
+                    "class": cls,
+                    "claim": claim.text,
+                    "source": event["id"],
+                    "confidence": confidence,
+                    "extraction_method": rules.LLM_STRUCTURED,
+                    "supports_hypothesis": _hypothesis_support(claim.supports_hypothesis),
+                    "category": claim.category,
+                }
+            )
+    return new_evidence
+
+
+def _persist_evidence(conn, prospect_id, *, config, version, new_evidence, supported):
+    """Insert evidence claims + the unverified-hypothesis row (no commit).
+
+    Idempotent via the evidence dedup key ``(prospect_id, class, source,
+    claim)``: re-extracting the same replies inserts nothing new. Returns the
+    unverified-hypothesis row id (or ``None``).
+    """
+    for ev in new_evidence:
+        rules.assert_valid_evidence(
+            cls=ev["class"],
+            confidence=ev["confidence"],
+            extraction_method=ev["extraction_method"],
+        )
+        rules.assert_valid_category(ev["category"])
+        evidence_repo.insert_evidence(
+            conn,
+            prospect_id=prospect_id,
+            cls=ev["class"],
+            claim=ev["claim"],
+            source=ev["source"],
+            confidence=ev["confidence"],
+            extraction_method=ev["extraction_method"],
+            supports_hypothesis=ev["supports_hypothesis"],
+            category=ev["category"],
+        )
+
+    unverified_id = None
+    if config.problem_hypothesis and not supported and version is not None:
+        unverified_id = evidence_repo.insert_evidence(
+            conn,
+            prospect_id=prospect_id,
+            cls=rules.UNVERIFIED_HYPOTHESIS,
+            claim=config.problem_hypothesis,
+            source=f"playbook:{version}",
+            confidence=rules.LOW,
+            extraction_method=rules.HUMAN,
+            supports_hypothesis=None,
+        )["id"]
+    return unverified_id
+
+
+def extract_evidence(conn, *, prospect_id, model=None, actor="user"):
+    """Extract evidence from a prospect's stored replies — no draft, no send.
+
+    The Daily Run's post-save evidence phase (spec #17 US30, issue #25)
+    reuses this service so dedup keys and provenance stay identical to the
+    conversation Copilot's. Raises ``GateViolation`` for a pre-acceptance
+    prospect (the rules are the database's source of truth); returns a
+    graceful ``missing_credentials`` error dict with no writes when the LLM
+    is unconfigured. Claims and the unverified-hypothesis row commit
+    atomically with their audit row.
+    """
+    prospect = _get_prospect(conn, prospect_id)
+    if prospect["state"] not in POST_ACCEPTANCE_STATES:
+        raise GateViolation(
+            f"Evidence extraction requires a post-acceptance prospect; "
+            f"{prospect['state']} is not allowed."
+        )
+
+    try:
+        resolved_model = copilot.resolve_model(model)
+    except ConfigError as exc:
+        return {
+            "prospect_id": prospect_id,
+            "error": "missing_credentials",
+            "message": str(exc),
+            "evidence": [],
+            "unverified_hypothesis_id": None,
+        }
+
+    events = events_repo.list_events(conn, prospect_id)
+    config, version = _load_playbook(conn, prospect["idea_id"])
+    new_evidence = _extract_claims(events, config, resolved_model)
+    supported = any(
+        ev["class"] == rules.CUSTOMER_STATEMENT and ev["supports_hypothesis"] == 1
+        for ev in new_evidence
+    )
+
+    try:
+        unverified_id = _persist_evidence(
+            conn,
+            prospect_id,
+            config=config,
+            version=version,
+            new_evidence=new_evidence,
+            supported=supported,
+        )
+        audit_repo.write_audit(
+            conn,
+            entity_type="prospect",
+            entity_id=prospect_id,
+            action="evidence_extracted",
+            actor=actor,
+            metadata={
+                "evidence_count": len(new_evidence),
+                "unverified_hypothesis": bool(unverified_id),
+            },
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+    return {
+        "prospect_id": prospect_id,
+        "error": None,
+        "evidence": new_evidence,
+        "unverified_hypothesis_id": unverified_id,
+    }
+
+
 def analyze_and_draft(conn, *, prospect_id, model=None, actor="user"):
     """Analyze a prospect's conversation and return evidence + a single draft.
 
@@ -173,37 +319,9 @@ def analyze_and_draft(conn, *, prospect_id, model=None, actor="user"):
                 }
 
     transcript = _transcript(events)
-    playbook_context = _playbook_context(config)
-    extraction_kwargs = dict(
-        problem_hypothesis=config.problem_hypothesis,
-        playbook_context=playbook_context,
-        conversation_context=transcript,
-    )
 
     # LLM extraction (evidence) — a failed extraction falls back to no claims.
-    new_evidence = []
-    for event in inbound:
-        try:
-            claims = copilot.extract_evidence_from_message(
-                message_text=event["content"], model=resolved_model, **extraction_kwargs
-            )
-        except copilot.ExtractionError:
-            claims = []
-        for claim in claims:
-            cls, confidence = rules.classify_claim(
-                claim.kind, quote=claim.quote, source_text=event["content"]
-            )
-            new_evidence.append(
-                {
-                    "class": cls,
-                    "claim": claim.text,
-                    "source": event["id"],
-                    "confidence": confidence,
-                    "extraction_method": rules.LLM_STRUCTURED,
-                    "supports_hypothesis": _hypothesis_support(claim.supports_hypothesis),
-                    "category": claim.category,
-                }
-            )
+    new_evidence = _extract_claims(events, config, resolved_model)
 
     # Gap analysis covers both prior outbound questions and already-extracted
     # evidence, so the copilot does not re-ask what the customer has provided.
@@ -245,37 +363,14 @@ def analyze_and_draft(conn, *, prospect_id, model=None, actor="user"):
 
     # Write phase (atomic): evidence, unverified hypothesis, draft, audit.
     try:
-        for ev in new_evidence:
-            rules.assert_valid_evidence(
-                cls=ev["class"],
-                confidence=ev["confidence"],
-                extraction_method=ev["extraction_method"],
-            )
-            rules.assert_valid_category(ev["category"])
-            evidence_repo.insert_evidence(
-                conn,
-                prospect_id=prospect_id,
-                cls=ev["class"],
-                claim=ev["claim"],
-                source=ev["source"],
-                confidence=ev["confidence"],
-                extraction_method=ev["extraction_method"],
-                supports_hypothesis=ev["supports_hypothesis"],
-                category=ev["category"],
-            )
-
-        unverified_id = None
-        if config.problem_hypothesis and not supported and version is not None:
-            unverified_id = evidence_repo.insert_evidence(
-                conn,
-                prospect_id=prospect_id,
-                cls=rules.UNVERIFIED_HYPOTHESIS,
-                claim=config.problem_hypothesis,
-                source=f"playbook:{version}",
-                confidence=rules.LOW,
-                extraction_method=rules.HUMAN,
-                supports_hypothesis=None,
-            )["id"]
+        unverified_id = _persist_evidence(
+            conn,
+            prospect_id,
+            config=config,
+            version=version,
+            new_evidence=new_evidence,
+            supported=supported,
+        )
 
         draft_id = None
         if draft:

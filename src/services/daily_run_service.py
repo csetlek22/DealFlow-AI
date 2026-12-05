@@ -6,7 +6,12 @@ interface, saves inbound replies exactly once via the existing
 ``source_event_key`` dedup, and records the run itself (start/end, status,
 phase reached, stop reason, read/write counts) in ``daily_runs``.
 
-After the reads it stages reply drafts (T20, issue #20): one structured Copilot
+After the reads it extracts evidence for every prospect that received new
+replies in this run (T25, issue #25): the existing Evidence service records
+claims with its usual dedup keys and provenance (``extract_evidence``), so a
+re-run over the same replies never duplicates a claim.
+
+It then stages reply drafts (T20, issue #20): one structured Copilot
 call per Idea bundles that Idea's stored conversations, and the resulting
 drafts are staged versioned in ``reply_drafts``, grouped per Idea in the
 run's output. Staging is reads + staging-table writes only — nothing is ever
@@ -28,10 +33,12 @@ LinkedIn is touched.
 
 from agents import conversation_copilot as copilot
 from config import ConfigError
+from domain.connection_state import GateViolation
 from logging_config import get_logger
 from services import (
     approval_service,
     conversation_service,
+    evidence_service,
     reply_draft_service,
     send_service,
 )
@@ -51,6 +58,7 @@ PHASE_SESSION = "session"
 PHASE_READ_CONVERSATIONS = "read-conversations"
 PHASE_READ_MESSAGES = "read-messages"
 PHASE_SAVE = "save"
+PHASE_EVIDENCE = "evidence"
 PHASE_SEND = "send"
 PHASE_DRAFT = "draft"
 PHASE_COMPLETE = "complete"
@@ -168,6 +176,8 @@ def run_daily(
     draft_error = None
     sent_ids = []
     uncertain_ids = []
+    new_reply_prospects = []
+    evidence_counts = {}
 
     try:
         session = client.session_status()
@@ -221,6 +231,19 @@ def run_daily(
                 )
                 if result["created"]:
                     write_count += 1
+                    if prospect["id"] not in new_reply_prospects:
+                        new_reply_prospects.append(prospect["id"])
+
+        # Evidence phase (spec #17 US30, issue #25): replies saved in this
+        # run are extracted through the existing Evidence service — same
+        # dedup keys, same provenance as the conversation Copilot. A
+        # pre-acceptance prospect is skipped (the database's rules are the
+        # source of truth); a hard stop never reaches this phase.
+        if stop_reason is None and new_reply_prospects:
+            phase = PHASE_EVIDENCE
+            evidence_counts = _extract_run_evidence(
+                conn, new_reply_prospects, model=model, actor=actor
+            )
 
         # Execute the operator-approved sends (T22): one at a time, each
         # verified by reading the conversation back in this same run. Runs
@@ -327,10 +350,12 @@ def run_daily(
         draft_error=draft_error,
         sent=sent_ids,
         uncertain=uncertain_ids,
+        evidence=evidence_counts,
     )
 
 
-def _output(run, *, drafts, draft_errors, draft_error, sent=None, uncertain=None):
+def _output(run, *, drafts, draft_errors, draft_error, sent=None, uncertain=None,
+            evidence=None):
     """Attach the staging + send output to the run record."""
     return {
         **dict(run),
@@ -339,7 +364,49 @@ def _output(run, *, drafts, draft_errors, draft_error, sent=None, uncertain=None
         "draft_error": draft_error,
         "sent": list(sent or []),
         "uncertain": list(uncertain or []),
+        "evidence": dict(evidence or {}),
     }
+
+
+def _extract_run_evidence(conn, prospect_ids, *, model, actor):
+    """Extract evidence for each prospect that received new replies.
+
+    Returns ``{prospect_id: evidence_count}``. A prospect the acceptance gate
+    excludes is skipped with a warning (rules are the database's source of
+    truth); missing LLM credentials are reported per prospect by the service
+    and skipped here — neither ever fails the run. Evidence rows are
+    internal records, not outbound actions, so they do not consume the
+    run's write budget.
+    """
+    counts = {}
+    for prospect_id in prospect_ids:
+        try:
+            result = evidence_service.extract_evidence(
+                conn, prospect_id=prospect_id, model=model, actor=actor
+            )
+        except GateViolation as exc:
+            logger.warning(
+                "daily run evidence skipped: %s",
+                exc,
+                extra={"prospect_id": prospect_id, "at": now_iso()},
+            )
+            continue
+        except Exception as exc:  # evidence is best-effort, never fatal
+            logger.warning(
+                "daily run evidence extraction failed: %s",
+                type(exc).__name__,
+                extra={"prospect_id": prospect_id, "at": now_iso()},
+            )
+            continue
+        if result["error"]:
+            logger.warning(
+                "daily run evidence extraction skipped: %s",
+                result["error"],
+                extra={"prospect_id": prospect_id, "at": now_iso()},
+            )
+            continue
+        counts[prospect_id] = len(result["evidence"])
+    return counts
 
 
 def _stage_reply_drafts(conn, *, run_id, model, actor, write_budget=None):
