@@ -23,6 +23,7 @@ from domain.connection_state import (
     GateViolation,
     is_person_dnc,
 )
+from domain.transcript import render_transcript
 from services import guards, idea_service
 from storage.repositories import audit as audit_repo
 from storage.repositories import conversation_events as events_repo
@@ -42,24 +43,6 @@ _RECOMMENDED_ACTION = {
 
 _get_prospect = guards.get_prospect
 _load_playbook = idea_service.get_playbook_config
-
-
-def _transcript(events):
-    """Render ordered events as a readable transcript for the LLM (context only).
-
-    Inbound messages are from the contact, never the founder, so they are
-    labelled ``Contact`` regardless of the ``authored_by`` recorder flag;
-    outbound messages are authored by the user or the AI assistant.
-    """
-    lines = []
-    for event in events:
-        direction = "outbound" if event["direction"] == "outbound" else "inbound"
-        if direction == "inbound":
-            who = "Contact"
-        else:
-            who = "You" if event["authored_by"] == "user" else "AI"
-        lines.append(f"[{direction} | {who}] {event['content']}")
-    return "\n".join(lines)
 
 
 def _playbook_context(config):
@@ -118,7 +101,7 @@ def _extract_claims(events, config, resolved_model):
     extraction_kwargs = dict(
         problem_hypothesis=config.problem_hypothesis,
         playbook_context=_playbook_context(config),
-        conversation_context=_transcript(events),
+        conversation_context=render_transcript(events),
     )
     new_evidence = []
     for event in inbound:
@@ -318,7 +301,7 @@ def analyze_and_draft(conn, *, prospect_id, model=None, actor="user"):
                     "recommended_action": _RECOMMENDED_ACTION[reason],
                 }
 
-    transcript = _transcript(events)
+    transcript = render_transcript(events)
 
     # LLM extraction (evidence) — a failed extraction falls back to no claims.
     new_evidence = _extract_claims(events, config, resolved_model)

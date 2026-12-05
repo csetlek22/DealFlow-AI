@@ -28,8 +28,9 @@ that blur the distinctions below.
 - **Prospect** — the association of an Organization and (optionally, until the
   decision-maker is identified) a Person with an Idea, carrying outreach state.
   Person-scoped: multiple people from one organization can be prospects for the
-  same idea, and one person can be a prospect for multiple ideas. `idea_prospect`
-  in the data model.
+  same idea, but one Person belongs to at most one Idea — the
+  **one-person-one-Idea** rule: attaching the same Person to a second Idea is
+  refused with `ConcurrentOutreachViolation`. `idea_prospect` in the data model.
 - **ICP (Ideal Customer Profile)** — the target customer description derived from a
   playbook (industries, titles, size, geography).
 - **Lead** (legacy) — the existing DealFlow AI concept of a discovered company with

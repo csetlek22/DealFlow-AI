@@ -229,6 +229,24 @@ def detect_escalation(text):
     return None
 
 
+def find_escalation(events):
+    """Return the escalation trigger carried by ``events``, else ``None``.
+
+    The one scan every escalation check shares (staging's per-person
+    ``escalation`` field and the approval gate's boolean block test): inbound
+    messages only, newest first — the most recent trigger wins, same
+    precedence as the conversation copilot. Returns the reason string
+    (``detect_escalation``'s citation label) or ``None``.
+    """
+    for event in sorted(events, key=lambda e: e["seq"], reverse=True):
+        if event["direction"] != "inbound":
+            continue
+        hit = detect_escalation(event["content"] or "")
+        if hit:
+            return hit[0]
+    return None
+
+
 def detect_opt_out(text):
     """Return the matching opt-out/rejection phrase, else ``None``.
 

@@ -37,12 +37,14 @@ from storage.repositories import reply_drafts as drafts_repo
 
 logger = get_logger(__name__)
 
-STATUS_PROPOSED = "proposed"
-STATUS_APPROVED = "approved"
-STATUS_REJECTED = "rejected"
-STATUS_EXPIRED = "expired"
-STATUS_ESCALATED = "escalated"
-STATUS_REPLACED = "replaced"
+# Lifecycle statuses: single import source is the reply-drafts repository
+# (the table owns these states), never restated here.
+STATUS_PROPOSED = drafts_repo.STATUS_PROPOSED
+STATUS_APPROVED = drafts_repo.STATUS_APPROVED
+STATUS_REJECTED = drafts_repo.STATUS_REJECTED
+STATUS_EXPIRED = drafts_repo.STATUS_EXPIRED
+STATUS_ESCALATED = drafts_repo.STATUS_ESCALATED
+STATUS_REPLACED = drafts_repo.STATUS_REPLACED
 
 DECISIONS = (STATUS_APPROVED, STATUS_REJECTED, STATUS_EXPIRED)
 
@@ -68,35 +70,12 @@ class ApprovalBlocked(Exception):
 
 def list_pending(conn, *, now=None):
     """Return every pending (``proposed``) draft with full review context."""
-    rows = conn.execute(
-        "SELECT d.id, d.run_id, d.idea_id, d.prospect_id, d.content, d.language, "
-        "       d.draft_version, d.escalation_reason, d.created_at, d.updated_at, "
-        "       p.state AS prospect_state, pp.name AS person_name, "
-        "       i.name AS idea_name "
-        "FROM reply_drafts d "
-        "JOIN prospects p ON p.id = d.prospect_id "
-        "JOIN ideas i ON i.id = d.idea_id "
-        "LEFT JOIN people pp ON pp.id = p.person_id "
-        "WHERE d.is_latest = 1 AND d.status = ? "
-        "ORDER BY d.created_at ASC, d.id ASC",
-        (STATUS_PROPOSED,),
-    ).fetchall()
-    return [dict(row) for row in rows]
+    return drafts_repo.list_pending(conn)
 
 
 def list_approved(conn, *, now=None):
     """Return approved, non-stale drafts: the only executable set (later #22)."""
-    cutoff = _cutoff(now)
-    rows = conn.execute(
-        "SELECT d.id, d.run_id, d.idea_id, d.prospect_id, d.content, "
-        "       d.language, d.draft_version, d.approved_at, d.created_at, "
-        "       d.updated_at "
-        "FROM reply_drafts d "
-        "WHERE d.is_latest = 1 AND d.status = ? AND d.approved_at >= ? "
-        "ORDER BY d.approved_at ASC, d.id ASC",
-        (STATUS_APPROVED, cutoff),
-    ).fetchall()
-    return [dict(row) for row in rows]
+    return drafts_repo.list_approved(conn, approved_after=_cutoff(now))
 
 
 def assert_draft_allowed(conn, prospect, *, action="stage a reply draft"):
@@ -220,12 +199,7 @@ def edit(conn, draft_id, *, content, actor="user", now=None):
 
 def expire_stale(conn, *, now=None, actor="system"):
     """Revert approvals older than the TTL back to pending (they cannot run)."""
-    cutoff = _cutoff(now)
-    stale = conn.execute(
-        "SELECT id, prospect_id, approved_at FROM reply_drafts "
-        "WHERE is_latest = 1 AND status = ? AND approved_at < ?",
-        (STATUS_APPROVED, cutoff),
-    ).fetchall()
+    stale = drafts_repo.list_stale_approvals(conn, approved_before=_cutoff(now))
     ts = now or now_iso()
     for row in stale:
         _write_decision(
@@ -320,10 +294,11 @@ def _cutoff(now):
 
 
 def _has_escalation(conn, prospect_id):
-    """True when any stored inbound message carries an escalation trigger."""
-    for event in events_repo.list_events(conn, prospect_id):
-        if event["direction"] != "inbound":
-            continue
-        if rules.detect_escalation(event["content"] or ""):
-            return True
-    return False
+    """True when any stored inbound message carries an escalation trigger.
+
+    The one escalation scan (``domain.evidence.find_escalation``) shared with
+    the Reply Drafter's per-person escalation field.
+    """
+    return (
+        rules.find_escalation(events_repo.list_events(conn, prospect_id)) is not None
+    )

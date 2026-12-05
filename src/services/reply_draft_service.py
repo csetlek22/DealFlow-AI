@@ -17,6 +17,7 @@ escalation rule.
 
 from agents import reply_drafter
 from domain import evidence as rules
+from domain.transcript import render_transcript
 from logging_config import get_logger
 from services import approval_service, idea_service
 from storage.ids import now_iso
@@ -29,23 +30,32 @@ from storage.repositories import reply_drafts as drafts_repo
 
 logger = get_logger(__name__)
 
-STATUS_PROPOSED = "proposed"
-STATUS_ESCALATED = "escalated"
-STATUS_REPLACED = "replaced"
+# Lifecycle statuses: single import source is the reply-drafts repository
+# (the table owns these states), never restated here.
+STATUS_PROPOSED = drafts_repo.STATUS_PROPOSED
+STATUS_ESCALATED = drafts_repo.STATUS_ESCALATED
+STATUS_REPLACED = drafts_repo.STATUS_REPLACED
 
 ERROR_MODEL = "model-error"
 ERROR_MALFORMED = "malformed-output"
 ERROR_MISSING_CREDENTIALS = "missing-credentials"
 
 
-def stage_idea_replies(conn, *, run_id, idea_id, model, actor="user"):
+def stage_idea_replies(conn, *, run_id, idea_id, model, actor="user",
+                       write_budget=None):
     """Stage one Idea's reply drafts from a single structured Copilot call.
 
-    Returns ``{"drafts": [...], "error": None}`` on success (``drafts`` empty
-    when nothing was warranted) or ``{"drafts": [], "error": <reason>}`` when
-    the structured output failed to parse (nothing staged) or the model call
+    Returns ``{"drafts": [...], "error": None, "truncated": bool}`` on
+    success (``drafts`` empty when nothing was warranted) or
+    ``{"drafts": [], "error": <reason>, "truncated": False}`` when the
+    structured output failed to parse (nothing staged) or the model call
     itself failed after its controlled retry. Commits its own transaction:
     staged drafts and the audit row land together or not at all.
+
+    ``write_budget`` caps how many drafts this call may stage (the run's
+    write budget): staging stops the moment the budget is spent and
+    ``truncated`` reports that entries remained — one Idea's batch can never
+    overshoot the run's write cap.
     """
     idea = ideas_repo.get_idea(conn, idea_id)
     if idea is None:
@@ -54,7 +64,7 @@ def stage_idea_replies(conn, *, run_id, idea_id, model, actor="user"):
     batch = _build_batch(conn, idea_id)
     if not batch:
         # Nothing stored for this Idea: no call, nothing to stage.
-        return {"drafts": [], "error": None}
+        return {"drafts": [], "error": None, "truncated": False}
 
     try:
         result = reply_drafter.draft_replies(
@@ -95,6 +105,7 @@ def stage_idea_replies(conn, *, run_id, idea_id, model, actor="user"):
 
     staged, escalated_count = [], 0
     blocked = []
+    truncated = False
     now = now_iso()
     try:
         for entry in batch:
@@ -120,6 +131,11 @@ def stage_idea_replies(conn, *, run_id, idea_id, model, actor="user"):
                 status, content, reason = STATUS_PROPOSED, message, None
             else:
                 continue
+            if write_budget is not None and len(staged) >= write_budget:
+                # Write budget spent with a draft still pending: stop staging
+                # here (the run hard-stops on ``truncated``).
+                truncated = True
+                break
             staged.append(
                 _insert_versioned(
                     conn,
@@ -177,7 +193,7 @@ def stage_idea_replies(conn, *, run_id, idea_id, model, actor="user"):
         idea_id,
         run_id,
     )
-    return {"drafts": staged, "error": None}
+    return {"drafts": staged, "error": None, "truncated": truncated}
 
 
 def _report_failure(conn, *, run_id, idea_id, reason, actor):
@@ -191,7 +207,7 @@ def _report_failure(conn, *, run_id, idea_id, reason, actor):
         metadata={"run_id": run_id, "reason": reason},
     )
     conn.commit()
-    return {"drafts": [], "error": reason}
+    return {"drafts": [], "error": reason, "truncated": False}
 
 
 def _insert_versioned(
@@ -261,23 +277,14 @@ def _build_batch(conn, idea_id):
                 "prospect_id": row["id"],
                 "contact": person["name"] if person else "",
                 "state": row["state"],
-                "transcript": _transcript(events),
+                "transcript": render_transcript(events),
                 "prior_draft": _prior_state(
                     drafts_repo.latest(conn, row["id"])
                 ),
-                "escalation": _find_escalation(events),
+                "escalation": rules.find_escalation(events),
             }
         )
     return batch
-
-
-def _transcript(events):
-    """Render conversation events chronologically (same format as T6)."""
-    lines = []
-    for e in events:
-        label = "Contact" if e["direction"] == "inbound" else "AI"
-        lines.append(f"[{e['direction']} | {label}] {e['content']}")
-    return "\n".join(lines)
 
 
 def _prior_state(prior):
@@ -290,14 +297,3 @@ def _prior_state(prior):
         "content": prior["content"],
         "escalation_reason": prior["escalation_reason"],
     }
-
-
-def _find_escalation(events):
-    """Newest inbound message first (same precedence as the conversation copilot)."""
-    for e in sorted(events, key=lambda e: e["seq"], reverse=True):
-        if e["direction"] != "inbound":
-            continue
-        hit = rules.detect_escalation(e["content"] or "")
-        if hit:
-            return hit[0]
-    return None

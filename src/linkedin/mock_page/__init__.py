@@ -13,12 +13,14 @@ the mapping holds even when no browser is installed).
 """
 
 import json
+import re
 import threading
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from linkedin import fake
+from linkedin.client import SESSION_ACTIVE
 
 PAGE_PATH = Path(__file__).with_name("index.html")
 
@@ -78,7 +80,11 @@ class MockMessagingServer:
         sent_invitations=None,
         invitations=None,
         authenticated=True,
+        session_state=SESSION_ACTIVE,
+        session_marker=True,
     ):
+        self.session_state = session_state
+        self.session_marker = session_marker
         self.state = {
             "authenticated": authenticated,
             "profile": "mock-operator" if authenticated else None,
@@ -97,6 +103,17 @@ class MockMessagingServer:
         server = self
         state = self.state
 
+        # The served page mirrors the session state: a challenge/restriction
+        # shows on the marker's data-state, and a login/challenge
+        # interstitial has no session marker at all.
+        page = PAGE_PATH.read_text(encoding="utf-8")
+        if not self.session_marker:
+            page = re.sub(r'<div id="session"[^>]*>.*?</div>\n?', "", page, count=1)
+        elif self.session_state != SESSION_ACTIVE:
+            page = page.replace(
+                'data-state="active"', f'data-state="{self.session_state}"', 1
+            )
+
         class _Handler(BaseHTTPRequestHandler):
             def log_message(self, *args):  # keep test output quiet
                 pass
@@ -111,7 +128,7 @@ class MockMessagingServer:
 
             def do_GET(self):
                 if self.path == "/":
-                    body = PAGE_PATH.read_bytes()
+                    body = page.encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
                     self.send_header("Content-Length", str(len(body)))

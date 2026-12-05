@@ -4,7 +4,7 @@ Transactional orchestration over the organization, person, prospect, and
 deduplication-review repositories. Every state-changing operation writes an
 ``audit_events`` row in the same transaction as the mutation (append-only), and
 the one-person-one-Idea rule (spec #17) is enforced here via
-``guards.assert_single_idea_attach`` — with the partial UNIQUE index
+``guards.assert_person_not_attached_elsewhere`` — with the partial UNIQUE index
 ``idx_one_active_outreach_per_person`` as the database backstop — so a bare
 SQLite constraint error is never surfaced to the user.
 """
@@ -233,7 +233,9 @@ def attach_person_to_idea(
 
     # One-person-one-Idea: a person attaches to exactly one Idea, whatever the
     # state of their existing prospect row (spec #17 US17).
-    guards.assert_single_idea_attach(conn, person_id=person_id, idea_id=idea_id)
+    guards.assert_person_not_attached_elsewhere(
+        conn, person_id=person_id, idea_id=idea_id
+    )
 
     try:
         result = prospects_repo.attach_person(

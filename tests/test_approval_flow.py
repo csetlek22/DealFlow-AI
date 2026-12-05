@@ -557,6 +557,46 @@ def test_drafts_count_toward_the_write_cap(conn):
     assert len(approval_service.list_pending(conn)) == 1
 
 
+def test_one_ideas_batch_cannot_overshoot_the_write_cap(conn):
+    """The cap is enforced inside the staging loop, not just between Ideas."""
+    idea_id, _, jane = _seed(
+        conn,
+        name="Jane Doe",
+        profile_url="https://www.linkedin.com/in/jane-doe",
+        domain="janedoe.example",
+    )
+    _, _, john = _seed(
+        conn,
+        name="John Smith",
+        idea_id=idea_id,
+        profile_url="https://www.linkedin.com/in/john-smith",
+        domain="johnsmith.example",
+    )
+    model = FakeModel(
+        [_batch((jane, "How many quotes a week?"), (john, "What does your team use?"))]
+    )
+
+    # Jane's conversation saves two replies, John's one: three of the four
+    # writes are spent on reads, so only one draft fits in this Idea's batch
+    # of two. The second draft must not push the run past the cap.
+    run = daily_run_service.run_daily(
+        conn, client=FakeLinkedInClient(), model=model, write_cap=4
+    )
+
+    assert run["status"] == "stopped"
+    assert run["stop_reason"] == "write-cap-reached"
+    assert run["phase"] == "draft"
+    assert run["write_count"] == 4  # 3 saved replies + 1 staged draft
+    assert len(approval_service.list_pending(conn)) == 1
+    record = conn.execute(
+        "SELECT status, stop_reason, phase, write_count FROM daily_runs"
+    ).fetchone()
+    assert record["status"] == "stopped"
+    assert record["stop_reason"] == "write-cap-reached"
+    assert record["phase"] == "draft"
+    assert record["write_count"] == 4
+
+
 def test_write_cap_must_be_positive(conn):
     with pytest.raises(ValueError):
         daily_run_service.run_daily(

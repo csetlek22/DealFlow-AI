@@ -207,7 +207,11 @@ def test_crash_mid_run_finalizes_failed_record_with_committed_counts_only(
             "ORDER BY created_at, rowid"
         )
     ]
-    assert actions == ["daily_run_started", "daily_run_failed"]
+    assert actions == [
+        "daily_run_started",
+        "daily_run_unmatched_participant",
+        "daily_run_failed",
+    ]
 
 
 # --- AC2 + AC3: restart is a fresh manual run with zero duplicate

@@ -1,3 +1,4 @@
+-- no-foreign-keys (table rebuild, per MIGRATIONS.md table-rebuild rule)
 -- T22 (issue #22): send-execution lifecycle on staged reply drafts (spec #17, US21/US22).
 --
 -- SQLite cannot ALTER a CHECK constraint, so the table is rebuilt with three

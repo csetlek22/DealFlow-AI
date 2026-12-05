@@ -6,7 +6,13 @@ whole run end-to-end. Every read is recorded in ``read_log`` so tests can
 assert what was (and was not) read under a read cap.
 """
 
-from linkedin.client import LinkedInClient
+from linkedin.client import (
+    SESSION_ACTIVE,
+    SESSION_CHALLENGE,
+    SESSION_LOGGED_OUT,
+    SESSION_RESTRICTED,
+    LinkedInClient,
+)
 
 
 class FakeLinkedInClient(LinkedInClient):
@@ -20,6 +26,7 @@ class FakeLinkedInClient(LinkedInClient):
         sent_invitations=None,
         invitations=None,
         authenticated=True,
+        session_state=SESSION_ACTIVE,
     ):
         self._conversations = (
             list(conversations) if conversations is not None else default_conversations()
@@ -36,15 +43,30 @@ class FakeLinkedInClient(LinkedInClient):
             list(invitations) if invitations is not None else default_invitations()
         )
         self._authenticated = authenticated
+        self._session_state = session_state
         self._sent_messages = []
         self.read_log = []
 
     # --- session ---
 
     def session_status(self):
+        """Report the mock page's own session state (``SESSION_*`` enum).
+
+        ``authenticated=False`` (or ``session_state="logged-out"``) models a
+        forced logout / login redirect; ``"challenge"`` and ``"restricted"``
+        model the CAPTCHA and account-restriction interstitials the browser
+        client detects on the page.
+        """
+        state = self._session_state
+        authenticated = self._authenticated and state != SESSION_LOGGED_OUT
+        if not authenticated:
+            state = SESSION_LOGGED_OUT
+        elif state not in (SESSION_ACTIVE, SESSION_CHALLENGE, SESSION_RESTRICTED):
+            state = SESSION_ACTIVE
         return {
-            "authenticated": self._authenticated,
-            "profile": "mock-operator" if self._authenticated else None,
+            "authenticated": authenticated,
+            "profile": "mock-operator" if authenticated else None,
+            "state": state,
         }
 
     # --- reads ---

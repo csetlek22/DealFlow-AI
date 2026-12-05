@@ -200,7 +200,7 @@ def test_validation_metrics_reflect_the_latest_run_without_manual_entry(conn):
 def _audit_rows(conn, *, entity_type, entity_id):
     rows = conn.execute(
         "SELECT action, metadata FROM audit_events "
-        "WHERE entity_type = ? AND entity_id = ? ORDER BY id",
+        "WHERE entity_type = ? AND entity_id = ? ORDER BY created_at, id",
         (entity_type, entity_id),
     ).fetchall()
     return [(r["action"], json.loads(r["metadata"] or "{}")) for r in rows]

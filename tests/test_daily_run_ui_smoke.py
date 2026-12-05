@@ -57,7 +57,8 @@ def test_daily_run_page_trigger_records_a_run(tmp_path, monkeypatch):
     conn = db_module.connect(db_path)
     try:
         runs = conn.execute(
-            "SELECT status, phase, read_count, write_count FROM daily_runs"
+            "SELECT status, phase, read_count, write_count, unmatched_count "
+            "FROM daily_runs"
         ).fetchall()
     finally:
         conn.close()
@@ -67,6 +68,12 @@ def test_daily_run_page_trigger_records_a_run(tmp_path, monkeypatch):
     # matching prospects: nothing is written, everything read is counted.
     assert runs[0]["read_count"] > 0
     assert runs[0]["write_count"] == 0
+    # US14: both default conversations are unmatched here, and the run's
+    # details say so instead of hiding the skip.
+    assert runs[0]["unmatched_count"] == 2
+    table = at.dataframe[0].value
+    rendered = table.to_string() if hasattr(table, "to_string") else str(table)
+    assert "Unmatched" in rendered
 
 
 # --- AC (T22): uncertain sends appear on the Daily Run page ---

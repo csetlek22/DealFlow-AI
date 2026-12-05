@@ -201,3 +201,49 @@ def _assert_full_loop(conn, client):
     ).fetchone()
     assert row["status"] == "sent"
     assert approval_service.list_approved(conn) == []
+
+
+@requires_browser
+@pytest.mark.parametrize("session_state", ["challenge", "restricted"])
+def test_browser_reads_security_states_off_the_session_marker(session_state):
+    """The client detects CAPTCHA/restriction states on the page itself.
+
+    Detection lives inside the existing ``session_status()`` contract (its
+    richer state enum) — the interface stays exactly seven operations.
+    """
+    with MockMessagingServer(session_state=session_state) as server:
+        with BrowserLinkedInClient(server.url) as client:
+            status = client.session_status()
+
+    assert status["state"] == session_state
+    assert status["authenticated"] is True
+
+
+@requires_browser
+def test_browser_reports_a_login_redirect_as_logged_out_not_a_crash():
+    """A page with no session marker (login redirect) is a state, not a failure."""
+    with MockMessagingServer(session_marker=False) as server:
+        with BrowserLinkedInClient(server.url) as client:
+            status = client.session_status()
+
+    assert status == {"authenticated": False, "profile": None, "state": "logged-out"}
+
+
+@requires_browser
+def test_session_challenge_hard_stops_a_run_started_through_the_browser(tmp_path):
+    """End to end: a challenged page stops the run at the session phase."""
+    import storage.db as db_module
+    from services import daily_run_service
+
+    conn = db_module.connect(str(tmp_path / "dealflow.db"))
+    try:
+        with MockMessagingServer(session_state="challenge") as server:
+            with BrowserLinkedInClient(server.url) as client:
+                run = daily_run_service.run_daily(conn, client=client, model=None)
+    finally:
+        conn.close()
+
+    assert run["status"] == "stopped"
+    assert run["stop_reason"] == "session-challenge"
+    assert run["phase"] == "session"
+    assert run["read_count"] == 0

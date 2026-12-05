@@ -117,8 +117,9 @@ CREATE UNIQUE INDEX idx_person_linkedin ON people(linkedin_url)
 
 -- Prospects (person-scoped idea <-> organization <-> person association).
 -- A prospect targets a decision-maker: multiple people from the same
--- organization can be prospects for the same idea (one row per person), and
--- one person can be a prospect for multiple ideas (one row per idea). Until a
+-- organization can be prospects for the same idea (one row per person), but
+-- one person attaches to at most one Idea — the one-person-one-Idea rule
+-- (a second Idea's row is refused at attach time). Until a
 -- decision-maker is identified, the row is org-level (person_id NULL).
 CREATE TABLE prospects (
     id                  TEXT PRIMARY KEY,
@@ -138,7 +139,8 @@ CREATE TABLE prospects (
 );
 
 -- One decision-maker per idea (person-scoped dedup). Allows many people per
--- organization per idea, and one person across many ideas.
+-- organization per idea; a person appears in at most one idea's prospect row
+-- (one-person-one-Idea, re-checked in the service layer).
 CREATE UNIQUE INDEX idx_prospect_person ON prospects(idea_id, person_id)
     WHERE person_id IS NOT NULL;
 
@@ -243,6 +245,64 @@ CREATE TABLE audit_events (
     created_at    TEXT NOT NULL
 );
 
+-- Organization deduplication review queue (migration 0002)
+CREATE TABLE dedup_reviews (
+    id              TEXT PRIMARY KEY,
+    organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    candidate_id    TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    reason          TEXT NOT NULL,
+    status          TEXT NOT NULL DEFAULT 'pending',
+    created_at      TEXT NOT NULL,
+    resolved_at     TEXT,
+    CHECK (organization_id <> candidate_id)
+);
+CREATE UNIQUE INDEX idx_dedup_reviews_pending ON dedup_reviews(organization_id, candidate_id, reason)
+    WHERE status = 'pending';
+
+-- Daily Run records (migrations 0008, 0012): one row per run — status, the
+-- phase it reached, why it stopped, read/write counts, and how many
+-- conversation participants could not be matched (manual-review flag).
+CREATE TABLE daily_runs (
+    id             TEXT PRIMARY KEY,
+    started_at     TEXT NOT NULL,
+    ended_at       TEXT,
+    status         TEXT NOT NULL
+        CHECK (status IN ('running', 'completed', 'stopped', 'failed')),
+    phase          TEXT NOT NULL,
+    stop_reason    TEXT,
+    read_count     INTEGER NOT NULL DEFAULT 0,
+    write_count    INTEGER NOT NULL DEFAULT 0,
+    unmatched_count INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX idx_daily_runs_started_at ON daily_runs(started_at DESC);
+
+-- Staged reply drafts (migrations 0009, 0010, 0011): versioned, never
+-- auto-sent. Status covers the approval lifecycle plus the send-execution
+-- states (sending/sent/uncertain); approved_at stamps the approval for the
+-- 7-day TTL. Draft content is frozen, never rewritten.
+CREATE TABLE reply_drafts (
+    id                TEXT PRIMARY KEY,
+    run_id            TEXT NOT NULL REFERENCES daily_runs(id) ON DELETE CASCADE,
+    idea_id           TEXT NOT NULL REFERENCES ideas(id) ON DELETE CASCADE,
+    prospect_id       TEXT NOT NULL REFERENCES prospects(id) ON DELETE CASCADE,
+    content           TEXT NOT NULL,
+    language          TEXT NOT NULL DEFAULT 'en',
+    draft_version     INTEGER NOT NULL,
+    is_latest         INTEGER NOT NULL DEFAULT 1,
+    status            TEXT NOT NULL
+        CHECK (status IN ('proposed', 'approved', 'rejected', 'expired',
+                          'replaced', 'escalated', 'sending', 'sent',
+                          'uncertain')),
+    escalation_reason TEXT,
+    approved_at       TEXT,
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL,
+    UNIQUE (prospect_id, draft_version)
+);
+CREATE INDEX idx_reply_drafts_latest ON reply_drafts(prospect_id, is_latest);
+CREATE INDEX idx_reply_drafts_run ON reply_drafts(run_id);
+CREATE INDEX idx_reply_drafts_idea ON reply_drafts(idea_id);
+
 -- Schema versioning (forward-only migrations)
 CREATE TABLE schema_migrations (
     version       INTEGER PRIMARY KEY,
@@ -257,16 +317,21 @@ graph database is required (see below).
 
 - **Nodes**: `ideas`, `playbooks`, `organizations`, `people`, `prospects`
   (association node), `outreach`, `conversation_events`, `message_drafts`,
-  `evidence`, `tasks`. (Non-graph tables: `audit_events`, `schema_migrations`.
-  12 tables total.)
+  `evidence`, `tasks`, `daily_runs`, `reply_drafts`. (Non-graph tables:
+  `audit_events`, `dedup_reviews`, `schema_migrations`.
+  15 tables total — the 14 application tables plus `schema_migrations`.)
 - **Edges** (foreign keys):
   - `ideas → playbooks` (versioned, 1:N)
   - `ideas → prospects` (1:N)
   - `organizations → people` (1:N employment)
   - `organizations → prospects` (1:N, one row per person per idea)
-  - `people → prospects` (1:N decision-maker; one person can target many ideas)
+  - `people → prospects` (decision-maker link; one-person-one-Idea: a person
+    has a prospect row in at most one Idea, enforced at attach time)
   - `prospects → outreach` (1:1 campaign)
   - `prospects → conversation_events` (1:N ordered by `seq`)
+  - `daily_runs → reply_drafts` (1:N: a run stages drafts; a draft names its run)
+  - `ideas → reply_drafts` (1:N staged drafts per Idea)
+  - `prospects → reply_drafts` (1:N versioned drafts per person)
   - `prospects → evidence` (1:N typed claims)
   - `prospects → tasks` (1:N)
 - **Evidence** is the graph's "attributed claim" node: it links to a `prospect`
@@ -327,7 +392,8 @@ real requirement (e.g. deep path analytics at scale) appears.
   `(idea_id, organization_id)` with `person_id NULL` (partial `UNIQUE` index
   `idx_prospect_org`). This supports:
   - multiple people from the same organization as prospects for the same idea,
-  - one person as a prospect for multiple ideas,
+  - one person in at most one idea (one-person-one-Idea: the service layer
+    refuses a second Idea's prospect row with `ConcurrentOutreachViolation`),
   - at most one org-level row per idea per organization.
   A prospect transitions from org-level to person-level by attaching
   `person_id`; the service layer attaches to the existing org-level row rather
@@ -336,14 +402,12 @@ real requirement (e.g. deep path analytics at scale) appears.
 - **Outreach** identity: `prospect_id` is `UNIQUE`, so there is at most one
   campaign per prospect — i.e. one per `(idea_id, person_id)`. No duplicate or
   conflicting campaign can exist for the same person within the same idea.
-  Cross-idea: a person may be a prospect for multiple ideas, but at most one of
-  those prospect rows may be in an *active* outreach/messaging state at a time
-  (partial `UNIQUE` index `idx_one_active_outreach_per_person`, re-checked
-  transactionally in the service layer). Once that campaign reaches a terminal
-  state (`CLOSED`/`DECLINED`/`OPTED_OUT`/`DISCONNECTED`), a new campaign in
-  another idea may begin — sequential campaigns across ideas remain possible.
-  This is a hard, atomic rejection (`ConcurrentOutreachViolation`), never merely
-  a UI warning.
+  Cross-idea: a person is attached to at most one idea (one-person-one-Idea),
+  so two ideas never hold prospect rows for the same person at once. The
+  partial `UNIQUE` index `idx_one_active_outreach_per_person` (invariant I6)
+  remains the database backstop for *active* outreach/messaging states, and
+  the service layer re-checks transactionally and raises a hard, atomic
+  rejection (`ConcurrentOutreachViolation`), never merely a UI warning.
 - **Imports** reference a source (CSV / LinkedIn export) and dedup key; a
   re-import is a no-op for already-present rows.
 
@@ -375,6 +439,13 @@ key; ambiguous (non-exact) person matching is not claimed and is tracked in T8
   `PRAGMA foreign_keys` is connection-level and cannot be toggled mid-
   transaction, so schema-rebuild migrations disable FKs (outside the
   transaction), rebuild, re-enable, and verify with `PRAGMA foreign_key_check`.
+- **Migration history** (one number per file, applied in order): `0001` core
+  schema · `0002` dedup reviews · `0003` person DNC · `0004` conversation
+  source key · `0005` evidence idempotency · `0006` evidence category -
+  `0007` audit immutability triggers · `0008` `daily_runs` · `0009`
+  `reply_drafts` · `0010` approval bookkeeping (`approved_at`) · `0011`
+  send-execution states (table rebuild, `-- no-foreign-keys` marker) -
+  `0012` `daily_runs.unmatched_count`.
 - **Backups** run before each migration and before any destructive operation via
   `VACUUM INTO 'backups/dealflow-<timestamp>.db'`. The `.db` and `backups/`
   files are git-ignored.

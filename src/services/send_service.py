@@ -33,9 +33,10 @@ from storage.repositories import reply_drafts as drafts_repo
 
 logger = get_logger(__name__)
 
-STATUS_SENDING = "sending"
-STATUS_SENT = "sent"
-STATUS_UNCERTAIN = "uncertain"
+# Lifecycle statuses: single import source is the reply-drafts repository.
+STATUS_SENDING = drafts_repo.STATUS_SENDING
+STATUS_SENT = drafts_repo.STATUS_SENT
+STATUS_UNCERTAIN = drafts_repo.STATUS_UNCERTAIN
 
 ACTION_SEND_STARTED = "reply_draft_send_started"
 ACTION_SENT = "reply_draft_sent"
@@ -55,10 +56,7 @@ def recover_in_flight(conn, *, actor="system", now=None):
     send never completed verification is never re-executed — the operator
     resolves it. Returns the number of drafts recovered.
     """
-    rows = conn.execute(
-        "SELECT id, prospect_id, approved_at FROM reply_drafts WHERE status = ?",
-        (STATUS_SENDING,),
-    ).fetchall()
+    rows = drafts_repo.list_by_status(conn, STATUS_SENDING)
     for row in rows:
         _resolve(
             conn,
@@ -79,19 +77,7 @@ def recover_in_flight(conn, *, actor="system", now=None):
 
 def list_uncertain(conn):
     """Return uncertain sends with full context (the operator's work list)."""
-    rows = conn.execute(
-        "SELECT d.id, d.run_id, d.idea_id, d.prospect_id, d.content, "
-        "       d.updated_at, p.state AS prospect_state, "
-        "       pp.name AS person_name, i.name AS idea_name "
-        "FROM reply_drafts d "
-        "JOIN prospects p ON p.id = d.prospect_id "
-        "JOIN ideas i ON i.id = d.idea_id "
-        "LEFT JOIN people pp ON pp.id = p.person_id "
-        "WHERE d.is_latest = 1 AND d.status = ? "
-        "ORDER BY d.updated_at ASC, d.id ASC",
-        (STATUS_UNCERTAIN,),
-    ).fetchall()
-    return [dict(row) for row in rows]
+    return drafts_repo.list_uncertain(conn)
 
 
 def execute_approved(conn, *, client, conversations, run_id, write_budget,

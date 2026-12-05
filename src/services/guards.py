@@ -45,10 +45,10 @@ def raise_concurrent_outreach_if_duplicate(exc, person_id):
         return
     raise ConcurrentOutreachViolation(
         f"Person {person_id} already has active outreach in another idea."
-    )
+    ) from exc
 
 
-def assert_single_idea_attach(conn, *, person_id, idea_id):
+def assert_person_not_attached_elsewhere(conn, *, person_id, idea_id):
     """Enforce the one-person-one-Idea rule (spec #17) on every attach.
 
     Raises ``ConcurrentOutreachViolation`` when the person already has a

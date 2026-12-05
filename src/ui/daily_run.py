@@ -56,6 +56,7 @@ def render():
                     f"Run {run['status']} at phase '{run['phase']}' "
                     f"({run['stop_reason']})."
                 )
+            _report_unmatched(run)
 
         _render_approvals(conn)
         _render_uncertain(conn)
@@ -75,6 +76,7 @@ def render():
                     "Reason": r["stop_reason"] or "",
                     "Reads": r["read_count"],
                     "Writes": r["write_count"],
+                    "Unmatched": r["unmatched_count"],
                 }
                 for r in runs
             ],
@@ -82,6 +84,17 @@ def render():
         )
     finally:
         conn.close()
+
+
+def _report_unmatched(run):
+    """Surface participants nobody could match (US14): flagged, not silent."""
+    unmatched = run.get("unmatched_count", 0)
+    if unmatched:
+        st.info(
+            f"{unmatched} conversation participant(s) could not be matched "
+            "to a person and are flagged for manual review "
+            "(audit: daily_run_unmatched_participant)."
+        )
 
 
 def _render_approvals(conn):

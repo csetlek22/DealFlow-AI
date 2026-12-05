@@ -18,7 +18,11 @@ raises, so it can never be mistaken for a success.
 
 import re
 
-from linkedin.client import LinkedInClient
+from linkedin.client import (
+    SESSION_ACTIVE,
+    SESSION_LOGGED_OUT,
+    LinkedInClient,
+)
 from linkedin.mock_page import SELECTORS
 
 # The thread pane marks which conversation's messages are rendered; the
@@ -91,11 +95,25 @@ class BrowserLinkedInClient(LinkedInClient):
     # --- session ---
 
     def session_status(self):
+        """Read the page's own session marker (never a credential check).
+
+        The marker's ``data-state`` carries the ``SESSION_*`` enum (challenge,
+        restricted, ...); a page with no marker at all is a login/challenge
+        interstitial — a forced logout — reported as a state the run stops on
+        instead of a generic timeout failure.
+        """
         self._ensure_loaded()
         session = self._page.locator(SELECTORS["session"])
+        if session.count() == 0:
+            return {
+                "authenticated": False,
+                "profile": None,
+                "state": SESSION_LOGGED_OUT,
+            }
         return {
             "authenticated": session.get_attribute("data-authenticated") == "true",
             "profile": session.get_attribute("data-profile") or None,
+            "state": session.get_attribute("data-state") or SESSION_ACTIVE,
         }
 
     # --- reads ---

@@ -48,6 +48,7 @@ from storage.repositories import audit as audit_repo
 from storage.repositories import daily_runs as daily_runs_repo
 from storage.repositories import people as people_repo
 from storage.repositories import prospects as prospects_repo
+from storage.repositories import reply_drafts as drafts_repo
 
 logger = get_logger(__name__)
 
@@ -66,6 +67,15 @@ PHASE_COMPLETE = "complete"
 REASON_READ_CAP = "read-cap-reached"
 REASON_WRITE_CAP = "write-cap-reached"
 REASON_SESSION_NOT_AUTHENTICATED = "session-not-authenticated"
+# The client detected a security/standing problem on the session itself
+# (CAPTCHA or identity challenge, account restriction): a logged hard stop,
+# never a generic failure (spec #17 US4/US5).
+REASON_SESSION_CHALLENGE = "session-challenge"
+REASON_SESSION_RESTRICTED = "session-restricted"
+# Three consecutive selector/parse failures mean the page shape we read is
+# broken: stop hard rather than grind through garbage.
+REASON_REPEATED_PARSE_FAILURE = "repeated-parse-failure"
+REPEATED_FAILURE_LIMIT = 3
 # A run whose process died before it could finalize (spec #17 US26,
 # issue #23): recovered by the next manual run, never resumed in place.
 REASON_INTERRUPTED = "interrupted"
@@ -83,6 +93,9 @@ _FINALIZE_ACTIONS = {
 
 ACTION_INTERRUPTED = "daily_run_interrupted"
 ACTION_CONTINUED = "daily_run_continued_after_interruption"
+# A conversation participant we could not match (US14): flagged for manual
+# review with its profile URL/name in the metadata.
+ACTION_UNMATCHED_PARTICIPANT = "daily_run_unmatched_participant"
 
 SOURCE_DAILY_RUN = "daily-run"
 DIRECTION_INBOUND = conversation_service.DIRECTION_INBOUND
@@ -178,12 +191,14 @@ def run_daily(
     uncertain_ids = []
     new_reply_prospects = []
     evidence_counts = {}
+    unmatched = 0
+    consecutive_failures = 0
 
     try:
         session = client.session_status()
-        if not session.get("authenticated"):
-            stop_reason = REASON_SESSION_NOT_AUTHENTICATED
-            raise _HardStop(stop_reason)
+        session_stop = _session_stop_reason(session)
+        if session_stop is not None:
+            raise _HardStop(session_stop)
 
         phase = PHASE_READ_CONVERSATIONS
         conversations = client.read_conversations()
@@ -198,7 +213,31 @@ def run_daily(
                 stop_reason = REASON_READ_CAP
                 stop_phase = phase
                 break
-            messages = client.read_messages(conversation["conversation_id"])
+            conversation_id = conversation.get("conversation_id")
+            messages = None
+            if conversation_id:
+                try:
+                    messages = client.read_messages(conversation_id)
+                except Exception as exc:  # selector/parse failure on the page
+                    logger.warning(
+                        "daily run conversation read failed",
+                        extra={
+                            "run_id": run["id"],
+                            "conversation_id": conversation_id,
+                            "error": type(exc).__name__,
+                            "at": now_iso(),
+                        },
+                    )
+            if messages is None:
+                # Three in a row means the page shape we read is broken:
+                # hard stop with a reason instead of failing generically.
+                consecutive_failures += 1
+                if consecutive_failures >= REPEATED_FAILURE_LIMIT:
+                    stop_reason = REASON_REPEATED_PARSE_FAILURE
+                    stop_phase = phase
+                    break
+                continue
+            consecutive_failures = 0
             read_count += len(messages)
             read.append((conversation, messages))
 
@@ -208,6 +247,25 @@ def run_daily(
         for conversation, messages in read:
             prospect = _match_prospect(conn, conversation)
             if prospect is None:
+                # US14: an unmatched participant is recorded visibly (audit
+                # row + run count) for manual review — never a silent skip,
+                # and never a person/prospect created on our side.
+                unmatched += 1
+                audit_repo.write_audit(
+                    conn,
+                    entity_type="daily_run",
+                    entity_id=run["id"],
+                    action=ACTION_UNMATCHED_PARTICIPANT,
+                    actor=actor,
+                    metadata={
+                        "conversation_id": conversation.get("conversation_id"),
+                        "name": conversation.get("participant_name"),
+                        "profile_url": conversation.get("profile_url"),
+                        "reason": "no matching prospect",
+                        "at": now_iso(),
+                    },
+                )
+                conn.commit()
                 continue
             for message in messages:
                 if message.get("direction") != DIRECTION_INBOUND:
@@ -277,17 +335,20 @@ def run_daily(
             # Hard stops (cap/session) never reach it; a stopped run stops
             # before anything is drafted.
             phase = PHASE_DRAFT
-            drafts_by_idea, draft_errors, draft_error, cap_hit = _stage_reply_drafts(
-                conn,
-                run_id=run["id"],
-                model=model,
-                actor=actor,
-                write_budget=write_cap - write_count,
+            drafts_by_idea, draft_errors, draft_error, stage_stop = (
+                _stage_reply_drafts(
+                    conn,
+                    run_id=run["id"],
+                    model=model,
+                    actor=actor,
+                    write_budget=write_cap - write_count,
+                    consecutive_failures=consecutive_failures,
+                )
             )
             write_count += sum(len(v) for v in drafts_by_idea.values())
-            if cap_hit:
+            if stage_stop is not None:
                 status = STATUS_STOPPED
-                stop_reason = REASON_WRITE_CAP
+                stop_reason = stage_stop
                 stop_phase = PHASE_DRAFT
                 phase = PHASE_DRAFT
                 _log_hard_stop(run["id"], phase=phase, reason=stop_reason)
@@ -317,6 +378,7 @@ def run_daily(
             stop_reason=stop_reason,
             read_count=read_count,
             write_count=write_count,
+            unmatched_count=unmatched,
             actor=actor,
         )
         raise
@@ -329,6 +391,7 @@ def run_daily(
         stop_reason=stop_reason,
         read_count=read_count,
         write_count=write_count,
+        unmatched_count=unmatched,
         actor=actor,
     )
     logger.info(
@@ -409,17 +472,25 @@ def _extract_run_evidence(conn, prospect_ids, *, model, actor):
     return counts
 
 
-def _stage_reply_drafts(conn, *, run_id, model, actor, write_budget=None):
+def _stage_reply_drafts(
+    conn, *, run_id, model, actor, write_budget=None, consecutive_failures=0
+):
     """Walk the active Ideas sequentially: one call per Idea, staging only.
 
-    Returns ``(drafts_by_idea, draft_errors, draft_error, cap_hit)``: staged
-    drafts grouped per Idea in processing order, a per-Idea reason for each
-    failed staging pass (malformed output stages nothing for that Idea), a
-    global reason that skipped the whole pass (missing LLM credentials), and
-    whether the write budget ran out with staging work still pending.
+    Returns ``(drafts_by_idea, draft_errors, draft_error, stop_reason)``:
+    staged drafts grouped per Idea in processing order, a per-Idea reason
+    for each failed staging pass (malformed output stages nothing for that
+    Idea), a global reason that skipped the whole pass (missing LLM
+    credentials), and a reason to hard-stop the run — ``write-cap-reached``
+    when the write budget ran out with staging work still pending (inside a
+    batch, not just between Ideas) or ``repeated-parse-failure`` after
+    three consecutive malformed batches — else ``None``.
+
+    ``consecutive_failures`` continues the run's read/parse-failure streak:
+    a malformed batch extends it, a clean staging pass clears it.
     """
     if not _has_staging_work(conn):
-        return {}, {}, None, False
+        return {}, {}, None, None
     try:
         model = copilot.resolve_model(model)
     except ConfigError:
@@ -427,34 +498,45 @@ def _stage_reply_drafts(conn, *, run_id, model, actor, write_budget=None):
             "reply drafting skipped: LLM credentials missing",
             extra={"run_id": run_id, "at": now_iso()},
         )
-        return {}, {}, reply_draft_service.ERROR_MISSING_CREDENTIALS, False
+        return {}, {}, reply_draft_service.ERROR_MISSING_CREDENTIALS, None
 
     drafts_by_idea = {}
     errors = {}
     for idea in ideas_repo.list_ideas(conn):
         if write_budget is not None and write_budget <= 0 and _has_staging_work(conn):
-            return drafts_by_idea, errors, None, True
+            return drafts_by_idea, errors, None, REASON_WRITE_CAP
         result = reply_draft_service.stage_idea_replies(
-            conn, run_id=run_id, idea_id=idea["id"], model=model, actor=actor
+            conn,
+            run_id=run_id,
+            idea_id=idea["id"],
+            model=model,
+            actor=actor,
+            write_budget=write_budget,
         )
-        if result["error"]:
+        if result["error"] == reply_draft_service.ERROR_MALFORMED:
             errors[idea["id"]] = result["error"]
-        elif result["drafts"]:
-            drafts_by_idea[idea["id"]] = result["drafts"]
-            if write_budget is not None:
-                write_budget -= len(result["drafts"])
-    return drafts_by_idea, errors, None, False
+            consecutive_failures += 1
+            if consecutive_failures >= REPEATED_FAILURE_LIMIT:
+                return drafts_by_idea, errors, None, REASON_REPEATED_PARSE_FAILURE
+        else:
+            consecutive_failures = 0
+            if result["error"]:
+                errors[idea["id"]] = result["error"]
+            elif result["drafts"]:
+                drafts_by_idea[idea["id"]] = result["drafts"]
+                if write_budget is not None:
+                    write_budget -= len(result["drafts"])
+        if result["truncated"]:
+            # This Idea's batch spent the last of the budget with drafts
+            # still pending: the cap is hit inside the batch, not only
+            # between Ideas — hard stop the run.
+            return drafts_by_idea, errors, None, REASON_WRITE_CAP
+    return drafts_by_idea, errors, None, None
 
 
 def _has_staging_work(conn):
     """True when any active Idea has a stored person-level conversation."""
-    row = conn.execute(
-        "SELECT 1 FROM conversation_events e "
-        "JOIN prospects p ON p.id = e.prospect_id "
-        "JOIN ideas i ON i.id = p.idea_id "
-        "WHERE p.person_id IS NOT NULL AND i.status = 'active' LIMIT 1"
-    ).fetchone()
-    return row is not None
+    return drafts_repo.has_staging_work(conn)
 
 
 class _HardStop(Exception):
@@ -472,11 +554,7 @@ def _recover_interrupted_runs(conn, *, run_id, actor, now=None):
     can state the continuation in the new run's audit trail. Deliberate
     stops and completions are not interruptions.
     """
-    rows = conn.execute(
-        "SELECT id, status, phase, stop_reason FROM daily_runs "
-        "WHERE id != ? ORDER BY started_at DESC, id DESC",
-        (run_id,),
-    ).fetchall()
+    rows = daily_runs_repo.list_other_runs(conn, before_run_id=run_id)
     if not rows:
         return None
 
@@ -522,7 +600,8 @@ def _recover_interrupted_runs(conn, *, run_id, actor, now=None):
     return None
 
 
-def _finalize(conn, run_id, *, status, phase, stop_reason, read_count, write_count, actor):
+def _finalize(conn, run_id, *, status, phase, stop_reason, read_count,
+              write_count, unmatched_count=0, actor):
     """Stamp the run's end state, write the lifecycle audit row, commit."""
     run = daily_runs_repo.finish(
         conn,
@@ -532,6 +611,7 @@ def _finalize(conn, run_id, *, status, phase, stop_reason, read_count, write_cou
         stop_reason=stop_reason,
         read_count=read_count,
         write_count=write_count,
+        unmatched_count=unmatched_count,
     )
     audit_repo.write_audit(
         conn,
@@ -544,6 +624,7 @@ def _finalize(conn, run_id, *, status, phase, stop_reason, read_count, write_cou
             "reason": stop_reason,
             "read_count": read_count,
             "write_count": write_count,
+            "unmatched": unmatched_count,
             "at": now_iso(),
         },
     )
@@ -557,6 +638,25 @@ def _log_hard_stop(run_id, *, phase, reason):
         "daily run hard stop",
         extra={"run_id": run_id, "phase": phase, "reason": reason, "at": now_iso()},
     )
+
+
+def _session_stop_reason(session):
+    """Map the client's session state to a hard-stop reason, or ``None``.
+
+    The seven-operation client reports security problems on the session
+    itself inside ``session_status()``'s state enum (spec #17 US4/US5): a
+    CAPTCHA/identity challenge, an account restriction, and a forced logout
+    / login redirect each stop the run at the session phase with their own
+    logged reason — never a generic failure.
+    """
+    state = session.get("state", "active")
+    if state == "challenge":
+        return REASON_SESSION_CHALLENGE
+    if state == "restricted":
+        return REASON_SESSION_RESTRICTED
+    if state == "logged-out" or not session.get("authenticated"):
+        return REASON_SESSION_NOT_AUTHENTICATED
+    return None
 
 
 def _match_prospect(conn, conversation):

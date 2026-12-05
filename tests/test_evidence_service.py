@@ -19,6 +19,7 @@ sys.path.insert(0, str(SRC))
 
 from domain import evidence as rules
 from domain.connection_state import INVITE_SENT, GateViolation
+from domain.transcript import render_transcript
 from schemas import EvidenceExtraction, ExtractedClaim, NextQuestion, PlaybookConfig
 from services import (
     connection_service,
@@ -241,7 +242,7 @@ def test_transcript_labels_inbound_as_contact(conn):
     _record_inbound(conn, prospect_id, "Yes, we struggle with that.")
 
     events = conversation_service.list_events(conn, prospect_id)
-    transcript = evidence_service._transcript(events)
+    transcript = render_transcript(events)
 
     assert "[inbound | Contact] Yes, we struggle with that." in transcript
 
