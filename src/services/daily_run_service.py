@@ -58,16 +58,23 @@ PHASE_COMPLETE = "complete"
 REASON_READ_CAP = "read-cap-reached"
 REASON_WRITE_CAP = "write-cap-reached"
 REASON_SESSION_NOT_AUTHENTICATED = "session-not-authenticated"
+# A run whose process died before it could finalize (spec #17 US26,
+# issue #23): recovered by the next manual run, never resumed in place.
+REASON_INTERRUPTED = "interrupted"
 
 STATUS_COMPLETED = "completed"
 STATUS_STOPPED = "stopped"
 STATUS_FAILED = "failed"
+STATUS_RUNNING = "running"
 
 _FINALIZE_ACTIONS = {
     STATUS_COMPLETED: "daily_run_completed",
     STATUS_STOPPED: "daily_run_stopped",
     STATUS_FAILED: "daily_run_failed",
 }
+
+ACTION_INTERRUPTED = "daily_run_interrupted"
+ACTION_CONTINUED = "daily_run_continued_after_interruption"
 
 SOURCE_DAILY_RUN = "daily-run"
 DIRECTION_INBOUND = conversation_service.DIRECTION_INBOUND
@@ -114,6 +121,11 @@ def run_daily(
         raise ValueError(f"write_cap must be >= 1; got {write_cap!r}")
 
     run = daily_runs_repo.create(conn, phase=PHASE_SESSION)
+    # AC3 (issue #23): this fresh manual run declares, in its own audit
+    # trail, that it continued after an interruption — with the reason —
+    # and any run record left stuck ``running`` by process death is
+    # finalized as interrupted first (never resumed in place).
+    interrupted = _recover_interrupted_runs(conn, run_id=run["id"], actor=actor)
     audit_repo.write_audit(
         conn,
         entity_type="daily_run",
@@ -122,6 +134,20 @@ def run_daily(
         actor=actor,
         metadata={"phase": PHASE_SESSION, "at": now_iso()},
     )
+    if interrupted is not None:
+        audit_repo.write_audit(
+            conn,
+            entity_type="daily_run",
+            entity_id=run["id"],
+            action=ACTION_CONTINUED,
+            actor=actor,
+            metadata={
+                "interrupted_run_id": interrupted["id"],
+                "interrupted_phase": interrupted["phase"],
+                "reason": interrupted["reason"],
+                "at": now_iso(),
+            },
+        )
     conn.commit()
 
     # T21 (spec #17 US20): approvals past their TTL revert to pending before
@@ -366,6 +392,67 @@ def _has_staging_work(conn):
 
 class _HardStop(Exception):
     """Internal control flow for a deliberate stop (cap, session)."""
+
+
+def _recover_interrupted_runs(conn, *, run_id, actor, now=None):
+    """Finalize run records left behind by a dead process (issue #23).
+
+    A run whose process died before ``_finalize`` could run stays
+    ``running`` forever — corrupt history. The next manual run sweeps
+    every such record to ``stopped`` with reason ``interrupted`` (its own
+    audit row), and returns the *latest* prior run if it ended as an
+    interruption (stuck ``running`` or finalized ``failed``) so the caller
+    can state the continuation in the new run's audit trail. Deliberate
+    stops and completions are not interruptions.
+    """
+    rows = conn.execute(
+        "SELECT id, status, phase, stop_reason FROM daily_runs "
+        "WHERE id != ? ORDER BY started_at DESC, id DESC",
+        (run_id,),
+    ).fetchall()
+    if not rows:
+        return None
+
+    latest = rows[0]
+    for row in rows:
+        if row["status"] != STATUS_RUNNING:
+            continue
+        daily_runs_repo.finish(
+            conn,
+            row["id"],
+            status=STATUS_STOPPED,
+            phase=row["phase"],
+            stop_reason=REASON_INTERRUPTED,
+            read_count=0,
+            write_count=0,
+            now=now,
+        )
+        audit_repo.write_audit(
+            conn,
+            entity_type="daily_run",
+            entity_id=row["id"],
+            action=ACTION_INTERRUPTED,
+            actor=actor,
+            metadata={
+                "phase": row["phase"],
+                "reason": REASON_INTERRUPTED,
+                "at": now or now_iso(),
+            },
+        )
+
+    if latest["status"] == STATUS_RUNNING:
+        return {
+            "id": latest["id"],
+            "phase": latest["phase"],
+            "reason": REASON_INTERRUPTED,
+        }
+    if latest["status"] == STATUS_FAILED:
+        return {
+            "id": latest["id"],
+            "phase": latest["phase"],
+            "reason": latest["stop_reason"],
+        }
+    return None
 
 
 def _finalize(conn, run_id, *, status, phase, stop_reason, read_count, write_count, actor):
