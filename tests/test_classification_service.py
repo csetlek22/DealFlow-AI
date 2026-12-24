@@ -338,6 +338,7 @@ def test_sync_endpoint_calls_classification_for_unclassified(conn):
         ).fetchone()
         assert sync_state is not None
         assert sync_state["idea_id"] == farming_idea_id
-        assert sync_state["status"] == "unclassified"
+        # After classification finds an idea and creates a prospect, status is "active"
+        assert sync_state["status"] == "active"
     finally:
         classification_service._TEST_MODEL_OVERRIDE = None

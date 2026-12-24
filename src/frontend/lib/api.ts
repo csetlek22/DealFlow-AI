@@ -387,6 +387,7 @@ export interface StagedDraft {
   status: string;
   escalation_reason: string | null;
   person_name: string | null;
+  person_linkedin_url: string | null;
   idea_name: string;
   prospect_state: string;
   created_at: string;

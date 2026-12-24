@@ -134,6 +134,7 @@ def list_queue(conn, *, status, order_by="created_at", approved_after=None):
         "       d.language, d.draft_version, d.escalation_reason, "
         "       d.approved_at, d.created_at, d.updated_at, "
         "       p.state AS prospect_state, pp.name AS person_name, "
+        "       pp.linkedin_url AS person_linkedin_url, "
         "       i.name AS idea_name "
         "FROM reply_drafts d "
         "JOIN prospects p ON p.id = d.prospect_id "

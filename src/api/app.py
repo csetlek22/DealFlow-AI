@@ -13,6 +13,7 @@ from typing import Optional
 
 from fastapi import FastAPI, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from domain.connection_state import (
@@ -235,6 +236,40 @@ async def _handle_sync(conn, req: SyncRequest) -> SyncResponse:
                 # If matching fails, leave prospect as None (unclassified).
                 pass
 
+    # If still no prospect, try LLM classification to find an idea, then create prospect.
+    if prospect is None:
+        try:
+            msg_dicts = [
+                {
+                    "sender": m.sender,
+                    "text": m.text,
+                    "timestamp": m.timestamp,
+                    "is_outgoing": m.is_outgoing,
+                }
+                for m in req.messages[:5]  # classify on first 5 messages
+            ]
+            classified_idea_id = classification_service.classify_conversation(
+                conn=conn,
+                messages=msg_dicts,
+            )
+            if classified_idea_id is not None:
+                # Classification found an idea; try to create a prospect.
+                try:
+                    match_result = matching_service.match_or_create_prospect(
+                        conn,
+                        linkedin_url=req.participant_linkedin_url,
+                        name=req.participant_name,
+                        idea_id=classified_idea_id,
+                    )
+                    from storage.repositories import prospects as prospects_repo
+                    prospect = prospects_repo.get_prospect(conn, match_result["prospect_id"])
+                except Exception:
+                    # If creation fails, conversation stays unclassified.
+                    pass
+        except classification_service.ClassificationError:
+            # Classification failure is non-fatal.
+            pass
+
     for msg in req.messages:
         source_event_key = _make_source_event_key(
             req.conversation_url, msg.sender, msg.timestamp
@@ -273,26 +308,6 @@ async def _handle_sync(conn, req: SyncRequest) -> SyncResponse:
     else:
         status = "unclassified"
         classified_idea_id = None
-        # No prospect matched; try LLM classification on the first 5 messages.
-        try:
-            msg_dicts = [
-                {
-                    "sender": m.sender,
-                    "text": m.text,
-                    "timestamp": m.timestamp,
-                    "is_outgoing": m.is_outgoing,
-                }
-                for m in req.messages
-            ]
-            classified_idea_id = classification_service.classify_conversation(
-                conn=conn,
-                messages=msg_dicts,
-            )
-            if classified_idea_id is not None:
-                status = "unclassified"  # still unclassified but with an idea_id
-        except classification_service.ClassificationError:
-            # Classification failure is non-fatal; conversation stays unclassified.
-            classified_idea_id = None
 
     _upsert_sync_state(
         conn,
@@ -316,10 +331,10 @@ def create_app(conn) -> FastAPI:
     """Build the FastAPI app wired to the given database connection."""
     app = FastAPI(title="DealFlow Chrome Extension Sync API")
 
-    # CORS: allow any chrome-extension:// origin.
+    # CORS: allow only chrome-extension:// origins.
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],  # Chrome extension origins are dynamic; accept all.
+        allow_origin_regex=r"^chrome-extension://.*",
         allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -336,7 +351,6 @@ def create_app(conn) -> FastAPI:
             except Exception:
                 pass
             # Return a 500 response instead of raising.
-            from fastapi.responses import JSONResponse
             return JSONResponse(
                 status_code=500,
                 content={"error": str(exc)},
@@ -396,7 +410,6 @@ def create_app(conn) -> FastAPI:
             (prospect_id,),
         ).fetchone()
         if row is None:
-            from fastapi.responses import JSONResponse
             return JSONResponse(status_code=404, content={"error": "not found"})
 
         events = conversation_service.list_events(conn, prospect_id)
@@ -431,13 +444,11 @@ def create_app(conn) -> FastAPI:
             "SELECT id FROM prospects WHERE id = ?", (prospect_id,)
         ).fetchone()
         if row is None:
-            from fastapi.responses import JSONResponse
             return JSONResponse(status_code=404, content={"error": "not found"})
 
         from storage.repositories import message_drafts as drafts_repo
         draft = drafts_repo.list_drafts(conn, prospect_id)
         if not draft:
-            from fastapi.responses import JSONResponse
             return JSONResponse(status_code=404, content={"error": "no draft"})
 
         latest = draft[-1]  # list_drafts orders by created_at ASC
@@ -494,7 +505,6 @@ def create_app(conn) -> FastAPI:
         ).fetchone()
 
         if row is None:
-            from fastapi.responses import JSONResponse
             return JSONResponse(status_code=404, content={"error": "not found"})
 
         ts = now_iso()
@@ -531,7 +541,6 @@ def create_app(conn) -> FastAPI:
             idea = idea_service.get_idea(conn, idea_id)
             return {"id": idea_id, "idea": dict(idea)}
         except ValueError as e:
-            from fastapi.responses import JSONResponse
             return JSONResponse(status_code=400, content={"error": str(e)})
 
     @app.put("/api/ideas/{idea_id}")
@@ -546,7 +555,6 @@ def create_app(conn) -> FastAPI:
             )
             return {"id": idea_id, "idea": dict(idea)}
         except ValueError as e:
-            from fastapi.responses import JSONResponse
             return JSONResponse(status_code=400, content={"error": str(e)})
 
     @app.post("/api/ideas/{idea_id}/archive")
@@ -556,7 +564,6 @@ def create_app(conn) -> FastAPI:
             idea = idea_service.archive_idea(conn, idea_id=idea_id)
             return {"id": idea_id, "idea": dict(idea)}
         except ValueError as e:
-            from fastapi.responses import JSONResponse
             return JSONResponse(status_code=400, content={"error": str(e)})
 
     @app.get("/api/ideas/{idea_id}/playbook")
@@ -566,7 +573,6 @@ def create_app(conn) -> FastAPI:
             config, version = idea_service.get_playbook_config(conn, idea_id)
             return {"idea_id": idea_id, "version": version, "config": config.model_dump()}
         except Exception as e:
-            from fastapi.responses import JSONResponse
             return JSONResponse(status_code=404, content={"error": str(e)})
 
     # -- prospect endpoints (T9 / spec #26) --
@@ -660,7 +666,6 @@ def create_app(conn) -> FastAPI:
             (prospect_id,),
         ).fetchone()
         if row is None:
-            from fastapi.responses import JSONResponse
             return JSONResponse(status_code=404, content={"error": "not found"})
 
         # Get conversation events
@@ -825,6 +830,7 @@ def create_app(conn) -> FastAPI:
                 "status": "proposed",
                 "escalation_reason": d["escalation_reason"],
                 "person_name": d["person_name"],
+                "person_linkedin_url": d.get("person_linkedin_url"),
                 "idea_name": d["idea_name"],
                 "prospect_state": d["prospect_state"],
                 "created_at": d["created_at"],
@@ -856,7 +862,6 @@ def create_app(conn) -> FastAPI:
                 },
             }
         except Exception as exc:
-            from fastapi.responses import JSONResponse
             return JSONResponse(
                 status_code=500,
                 content={"error": str(exc)},
@@ -868,20 +873,17 @@ def create_app(conn) -> FastAPI:
         from storage.repositories import daily_runs as runs_repo
         run = runs_repo.get_run(conn, run_id)
         if run is None:
-            from fastapi.responses import JSONResponse
             return JSONResponse(status_code=404, content={"error": "run not found"})
 
         from storage.repositories import reply_drafts as drafts_repo
         draft = drafts_repo.get_draft(conn, draft_id)
         if draft is None:
-            from fastapi.responses import JSONResponse
             return JSONResponse(status_code=404, content={"error": "draft not found"})
 
         try:
             result = approval_service.approve(conn, draft_id)
             return {"id": result["id"], "status": result["status"]}
         except (approval_service.ApprovalBlocked, ValueError, InvalidTransition) as exc:
-            from fastapi.responses import JSONResponse
             return JSONResponse(status_code=400, content={"error": str(exc)})
 
     @app.post("/api/daily-runs/{run_id}/reject/{draft_id}")
@@ -890,20 +892,17 @@ def create_app(conn) -> FastAPI:
         from storage.repositories import daily_runs as runs_repo
         run = runs_repo.get_run(conn, run_id)
         if run is None:
-            from fastapi.responses import JSONResponse
             return JSONResponse(status_code=404, content={"error": "run not found"})
 
         from storage.repositories import reply_drafts as drafts_repo
         draft = drafts_repo.get_draft(conn, draft_id)
         if draft is None:
-            from fastapi.responses import JSONResponse
             return JSONResponse(status_code=404, content={"error": "draft not found"})
 
         try:
             result = approval_service.reject(conn, draft_id)
             return {"id": result["id"], "status": result["status"]}
         except (ValueError, InvalidTransition) as exc:
-            from fastapi.responses import JSONResponse
             return JSONResponse(status_code=400, content={"error": str(exc)})
 
     # -- outreach queue endpoints (T10 / spec #26) --
@@ -924,13 +923,10 @@ def create_app(conn) -> FastAPI:
             )
             return {"prospect_id": prospect_id, "note": result["note"]}
         except InviteNoteTooLong as exc:
-            from fastapi.responses import JSONResponse
             return JSONResponse(status_code=400, content={"error": str(exc)})
         except GateViolation as exc:
-            from fastapi.responses import JSONResponse
             return JSONResponse(status_code=400, content={"error": str(exc)})
         except ValueError as exc:
-            from fastapi.responses import JSONResponse
             return JSONResponse(status_code=404, content={"error": str(exc)})
 
     @app.post("/api/outreach-queue/{prospect_id}/send")
@@ -942,13 +938,10 @@ def create_app(conn) -> FastAPI:
             )
             return {"prospect_id": prospect_id, "state": result["state"]}
         except ValueError as exc:
-            from fastapi.responses import JSONResponse
             return JSONResponse(status_code=404, content={"error": str(exc)})
         except GateViolation as exc:
-            from fastapi.responses import JSONResponse
             return JSONResponse(status_code=400, content={"error": str(exc)})
         except InvalidTransition as exc:
-            from fastapi.responses import JSONResponse
             return JSONResponse(status_code=400, content={"error": str(exc)})
 
     @app.post("/api/outreach-queue/{prospect_id}/accept")
@@ -956,7 +949,6 @@ def create_app(conn) -> FastAPI:
         """Record verified acceptance (gate I1)."""
         method = (req.acceptance_method or "").strip()
         if method not in ACCEPTANCE_METHODS:
-            from fastapi.responses import JSONResponse
             return JSONResponse(
                 status_code=400,
                 content={
@@ -973,13 +965,10 @@ def create_app(conn) -> FastAPI:
             )
             return {"prospect_id": prospect_id, "state": result["state"]}
         except ValueError as exc:
-            from fastapi.responses import JSONResponse
             return JSONResponse(status_code=404, content={"error": str(exc)})
         except GateViolation as exc:
-            from fastapi.responses import JSONResponse
             return JSONResponse(status_code=400, content={"error": str(exc)})
         except InvalidTransition as exc:
-            from fastapi.responses import JSONResponse
             return JSONResponse(status_code=400, content={"error": str(exc)})
 
     # -- validation insights endpoints (T11 / spec #26) --

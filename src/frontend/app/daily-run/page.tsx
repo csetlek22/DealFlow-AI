@@ -81,9 +81,9 @@ export default function DailyRunPage() {
   const handleCopyAndOpen = async (draft: StagedDraft) => {
     try {
       await navigator.clipboard.writeText(draft.content);
-      // Open LinkedIn conversation for this prospect
-      // We don't have the URL in the draft, so we'd need to fetch it
-      // For now, just copy to clipboard
+      if (draft.person_linkedin_url) {
+        window.open(draft.person_linkedin_url, '_blank');
+      }
     } catch (err) {
       console.error('Copy failed', err);
     }
