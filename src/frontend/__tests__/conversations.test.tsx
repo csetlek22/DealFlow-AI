@@ -11,6 +11,8 @@ const mockFetchConversations = api.fetchConversations as jest.MockedFunction<typ
 const mockFetchConversationDetail = api.fetchConversationDetail as jest.MockedFunction<typeof api.fetchConversationDetail>;
 const mockFetchDraft = api.fetchDraft as jest.MockedFunction<typeof api.fetchDraft>;
 const mockFetchSyncStatus = api.fetchSyncStatus as jest.MockedFunction<typeof api.fetchSyncStatus>;
+const mockFetchFailedSyncs = api.fetchFailedSyncs as jest.MockedFunction<typeof api.fetchFailedSyncs>;
+const mockRetryFailedSync = api.retryFailedSync as jest.MockedFunction<typeof api.retryFailedSync>;
 const mockTriggerSync = extension.triggerSync as jest.MockedFunction<typeof extension.triggerSync>;
 const mockOpenConversationUrl = extension.openConversationUrl as jest.MockedFunction<typeof extension.openConversationUrl>;
 
@@ -64,6 +66,16 @@ describe('ConversationsPage', () => {
     mockFetchSyncStatus.mockResolvedValue({
       last_synced_at: '2024-01-01T00:00:00Z',
       conversation_count: 1,
+    });
+    mockFetchFailedSyncs.mockResolvedValue({
+      failed_syncs: [],
+      total: 0,
+    });
+    mockRetryFailedSync.mockResolvedValue({
+      id: 'fs1',
+      status: 'pending_retry',
+      retry_count: 0,
+      error_reason: 'Selector not found',
     });
     mockTriggerSync.mockResolvedValue({ synced: 0, failed: 0 });
     mockOpenConversationUrl.mockImplementation(() => {});
@@ -136,5 +148,184 @@ describe('ConversationsPage', () => {
     // "Hello there" appears in both the list preview and the message history
     const messageElements = screen.getAllByText('Hello there');
     expect(messageElements.length).toBeGreaterThan(0);
+  });
+});
+
+describe('ConversationsPage - Failed Syncs', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockFetchConversations.mockResolvedValue({
+      conversations: [
+        {
+          prospect_id: 'p1',
+          person_name: 'John Doe',
+          person_title: 'CEO',
+          idea_name: 'Test Idea',
+          organization_name: 'Test Org',
+          state: 'AWAITING_REPLY',
+          do_not_contact: false,
+          last_message_preview: 'Hello there',
+          message_count: 2,
+        },
+      ],
+      total: 1,
+    });
+    mockFetchConversationDetail.mockResolvedValue({
+      prospect_id: 'p1',
+      person_name: 'John Doe',
+      person_title: 'CEO',
+      idea_name: 'Test Idea',
+      organization_name: 'Test Org',
+      state: 'AWAITING_REPLY',
+      do_not_contact: false,
+      person_linkedin_url: 'https://linkedin.com/in/johndoe',
+      messages: [],
+    });
+    mockFetchDraft.mockRejectedValue(new Error('No draft'));
+    mockFetchSyncStatus.mockResolvedValue({
+      last_synced_at: '2024-01-01T00:00:00Z',
+      conversation_count: 1,
+    });
+    mockTriggerSync.mockResolvedValue({ synced: 0, failed: 0 });
+    mockOpenConversationUrl.mockImplementation(() => {});
+  });
+
+  it('shows warning banner when failed syncs exist', async () => {
+    mockFetchFailedSyncs.mockResolvedValue({
+      failed_syncs: [
+        {
+          id: 'fs1',
+          conversation_url: 'https://linkedin.com/msg/123',
+          error_reason: 'Selector not found',
+          retry_count: 0,
+          last_attempted_at: '2024-01-01T00:00:00Z',
+          created_at: '2024-01-01T00:00:00Z',
+        },
+      ],
+      total: 1,
+    });
+
+    render(<ConversationsPage />);
+
+    await waitFor(() => {
+      expect(screen.getByText(/1 conversation okunamadi/i)).toBeInTheDocument();
+    });
+  });
+
+  it('does not show warning banner when no failed syncs', async () => {
+    mockFetchFailedSyncs.mockResolvedValue({
+      failed_syncs: [],
+      total: 0,
+    });
+
+    render(<ConversationsPage />);
+
+    await waitFor(() => {
+      expect(screen.getByText('John Doe')).toBeInTheDocument();
+    });
+
+    expect(screen.queryByText(/conversation okunamadi/i)).not.toBeInTheDocument();
+  });
+
+  it('shows expandable list of failed conversations', async () => {
+    mockFetchFailedSyncs.mockResolvedValue({
+      failed_syncs: [
+        {
+          id: 'fs1',
+          conversation_url: 'https://linkedin.com/msg/123',
+          error_reason: 'Selector not found',
+          retry_count: 2,
+          last_attempted_at: '2024-01-01T00:00:00Z',
+          created_at: '2024-01-01T00:00:00Z',
+        },
+        {
+          id: 'fs2',
+          conversation_url: 'https://linkedin.com/msg/456',
+          error_reason: 'Timeout while loading',
+          retry_count: 1,
+          last_attempted_at: '2024-01-01T00:00:00Z',
+          created_at: '2024-01-01T00:00:00Z',
+        },
+      ],
+      total: 2,
+    });
+
+    render(<ConversationsPage />);
+
+    await waitFor(() => {
+      expect(screen.getByText(/2 conversation okunamadi/i)).toBeInTheDocument();
+    });
+
+    // Expand the list
+    const expandButton = screen.getByRole('button', { name: /2 conversation okunamadi/i });
+    await userEvent.click(expandButton);
+
+    // Both failed conversations should be visible
+    expect(screen.getByText('https://linkedin.com/msg/123')).toBeInTheDocument();
+    expect(screen.getByText('Selector not found')).toBeInTheDocument();
+    expect(screen.getByText('https://linkedin.com/msg/456')).toBeInTheDocument();
+    expect(screen.getByText('Timeout while loading')).toBeInTheDocument();
+  });
+
+  it('shows Tekrar Dene button for each failed conversation', async () => {
+    mockFetchFailedSyncs.mockResolvedValue({
+      failed_syncs: [
+        {
+          id: 'fs1',
+          conversation_url: 'https://linkedin.com/msg/123',
+          error_reason: 'Network error',
+          retry_count: 0,
+          last_attempted_at: '2024-01-01T00:00:00Z',
+          created_at: '2024-01-01T00:00:00Z',
+        },
+      ],
+      total: 1,
+    });
+
+    render(<ConversationsPage />);
+
+    await waitFor(() => {
+      expect(screen.getByText(/1 conversation okunamadi/i)).toBeInTheDocument();
+    });
+
+    // Expand the list
+    const expandButton = screen.getByRole('button', { name: /1 conversation okunamadi/i });
+    await userEvent.click(expandButton);
+
+    // Retry button should be visible
+    const retryButtons = screen.getAllByRole('button', { name: /Tekrar Dene/i });
+    expect(retryButtons.length).toBe(1);
+  });
+
+  it('calls retry API when Tekrar Dene is clicked', async () => {
+    mockFetchFailedSyncs.mockResolvedValue({
+      failed_syncs: [
+        {
+          id: 'fs1',
+          conversation_url: 'https://linkedin.com/msg/123',
+          error_reason: 'Network error',
+          retry_count: 0,
+          last_attempted_at: '2024-01-01T00:00:00Z',
+          created_at: '2024-01-01T00:00:00Z',
+        },
+      ],
+      total: 1,
+    });
+
+    render(<ConversationsPage />);
+
+    await waitFor(() => {
+      expect(screen.getByText(/1 conversation okunamadi/i)).toBeInTheDocument();
+    });
+
+    // Expand the list
+    const expandButton = screen.getByRole('button', { name: /1 conversation okunamadi/i });
+    await userEvent.click(expandButton);
+
+    // Click the retry button
+    const retryButton = screen.getByRole('button', { name: /Tekrar Dene/i });
+    await userEvent.click(retryButton);
+
+    expect(mockRetryFailedSync).toHaveBeenCalledWith('fs1');
   });
 });

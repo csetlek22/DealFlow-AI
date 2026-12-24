@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
-import { Conversation, ConversationDetail, Draft, SyncStatus, fetchConversations, fetchConversationDetail, fetchDraft, fetchSyncStatus } from '../../lib/api';
+import { Conversation, ConversationDetail, Draft, FailedSync, SyncStatus, fetchConversations, fetchConversationDetail, fetchDraft, fetchFailedSyncs, fetchSyncStatus, retryFailedSync } from '../../lib/api';
 import { openConversationUrl, triggerSync } from '../../lib/extension';
 
 export default function ConversationsPage() {
@@ -10,6 +10,9 @@ export default function ConversationsPage() {
   const [detail, setDetail] = useState<ConversationDetail | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null);
+  const [failedSyncs, setFailedSyncs] = useState<FailedSync[]>([]);
+  const [failedSyncsExpanded, setFailedSyncsExpanded] = useState(false);
+  const [retryingIds, setRetryingIds] = useState<Set<string>>(new Set());
   const [syncing, setSyncing] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -29,8 +32,18 @@ export default function ConversationsPage() {
     }
   }, [selectedId]);
 
+  const loadFailedSyncs = useCallback(async () => {
+    try {
+      const data = await fetchFailedSyncs();
+      setFailedSyncs(data.failed_syncs);
+    } catch {
+      // Failed syncs are non-critical; silently ignore.
+    }
+  }, []);
+
   useEffect(() => {
     loadConversations();
+    loadFailedSyncs();
   }, []);
 
   useEffect(() => {
@@ -55,10 +68,27 @@ export default function ConversationsPage() {
       const status = await fetchSyncStatus();
       setSyncStatus(status);
       await loadConversations();
+      await loadFailedSyncs();
     } catch (err) {
       setSyncError(err instanceof Error ? err.message : 'Sync failed');
     } finally {
       setSyncing(false);
+    }
+  };
+
+  const handleRetry = async (failedId: string) => {
+    setRetryingIds((prev) => new Set(prev).add(failedId));
+    try {
+      await retryFailedSync(failedId);
+      await loadFailedSyncs();
+    } catch (err) {
+      setSyncError(err instanceof Error ? err.message : 'Retry failed');
+    } finally {
+      setRetryingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(failedId);
+        return next;
+      });
     }
   };
 
@@ -91,6 +121,39 @@ export default function ConversationsPage() {
           Last sync: {syncStatus.last_synced_at ? new Date(syncStatus.last_synced_at).toLocaleString() : 'Never'}
           {' | '}
           {syncStatus.conversation_count} conversation(s)
+        </div>
+      )}
+
+      {failedSyncs.length > 0 && (
+        <div style={styles.failedSyncsSection}>
+          <button
+            onClick={() => setFailedSyncsExpanded(!failedSyncsExpanded)}
+            style={styles.failedSyncsBanner}
+          >
+            {failedSyncsExpanded ? '\u25BC' : '\u25B6'} {failedSyncs.length} conversation okunamadi
+          </button>
+          {failedSyncsExpanded && (
+            <div style={styles.failedSyncsList}>
+              {failedSyncs.map((fs) => (
+                <div key={fs.id} style={styles.failedSyncItem}>
+                  <div style={styles.failedSyncInfo}>
+                    <span style={styles.failedSyncUrl}>{fs.conversation_url}</span>
+                    <span style={styles.failedSyncError}>{fs.error_reason}</span>
+                    <span style={styles.failedSyncMeta}>
+                      {fs.retry_count} retry attempt(s) | Last: {new Date(fs.last_attempted_at).toLocaleString()}
+                    </span>
+                  </div>
+                  <button
+                    onClick={() => handleRetry(fs.id)}
+                    disabled={retryingIds.has(fs.id)}
+                    style={styles.retryButton}
+                  >
+                    {retryingIds.has(fs.id) ? 'Tekrar deneniyor...' : 'Tekrar Dene'}
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
@@ -185,6 +248,30 @@ const styles: Record<string, React.CSSProperties> = {
   },
   syncStatus: { color: '#666', fontSize: '0.85rem', marginBottom: '1rem' },
   error: { color: '#d32f2f', background: '#ffeaea', padding: '0.5rem', borderRadius: '4px', marginBottom: '1rem' },
+  failedSyncsSection: { marginBottom: '1rem' },
+  failedSyncsBanner: {
+    display: 'block', width: '100%', textAlign: 'left',
+    padding: '0.5rem 0.75rem', background: '#fff3cd', color: '#856404',
+    border: '1px solid #ffc107', borderRadius: '4px', cursor: 'pointer',
+    fontSize: '0.9rem', fontWeight: 600,
+  },
+  failedSyncsList: {
+    border: '1px solid #ffc107', borderTop: 'none', borderRadius: '0 0 4px 4px',
+    padding: '0.5rem', background: '#fffdf5',
+  },
+  failedSyncItem: {
+    display: 'flex', justifyContent: 'space-between', alignItems: 'center',
+    padding: '0.5rem', borderBottom: '1px solid #ffeaa7', gap: '0.5rem',
+  },
+  failedSyncInfo: { display: 'flex', flexDirection: 'column', gap: '0.15rem', flex: 1, minWidth: 0 },
+  failedSyncUrl: { fontSize: '0.8rem', color: '#333', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+  failedSyncError: { fontSize: '0.8rem', color: '#d32f2f' },
+  failedSyncMeta: { fontSize: '0.7rem', color: '#888' },
+  retryButton: {
+    padding: '0.35rem 0.75rem', background: '#0070f3', color: '#fff',
+    border: 'none', borderRadius: '4px', cursor: 'pointer', fontSize: '0.8rem',
+    whiteSpace: 'nowrap', flexShrink: 0,
+  },
   layout: { display: 'grid', gridTemplateColumns: '300px 1fr', gap: '1rem' },
   sidebar: { borderRight: '1px solid #eaeaea', paddingRight: '1rem', overflowY: 'auto' },
   list: { listStyle: 'none', padding: 0, margin: 0 },

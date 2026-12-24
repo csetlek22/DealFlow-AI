@@ -15,6 +15,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
+from domain.connection_state import InvalidTransition
 from services import (
     approval_service,
     classification_service,
@@ -804,7 +805,8 @@ def create_app(conn) -> FastAPI:
 
         latest_run = runs[0]
 
-        # Get pending drafts for the latest run
+        # Get pending drafts for the latest run. list_pending returns
+        # rows without a 'status' key (status is always 'proposed').
         pending = approval_service.list_pending(conn)
         drafts = [
             {
@@ -815,7 +817,7 @@ def create_app(conn) -> FastAPI:
                 "content": d["content"],
                 "language": d["language"],
                 "draft_version": d["draft_version"],
-                "status": d["status"],
+                "status": "proposed",
                 "escalation_reason": d["escalation_reason"],
                 "person_name": d["person_name"],
                 "idea_name": d["idea_name"],
@@ -873,7 +875,7 @@ def create_app(conn) -> FastAPI:
         try:
             result = approval_service.approve(conn, draft_id)
             return {"id": result["id"], "status": result["status"]}
-        except (approval_service.ApprovalBlocked, ValueError) as exc:
+        except (approval_service.ApprovalBlocked, ValueError, InvalidTransition) as exc:
             from fastapi.responses import JSONResponse
             return JSONResponse(status_code=400, content={"error": str(exc)})
 
@@ -895,7 +897,7 @@ def create_app(conn) -> FastAPI:
         try:
             result = approval_service.reject(conn, draft_id)
             return {"id": result["id"], "status": result["status"]}
-        except ValueError as exc:
+        except (ValueError, InvalidTransition) as exc:
             from fastapi.responses import JSONResponse
             return JSONResponse(status_code=400, content={"error": str(exc)})
 
