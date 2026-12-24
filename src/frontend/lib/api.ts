@@ -48,6 +48,28 @@ export interface SyncStatus {
   conversation_count: number;
 }
 
+export interface FailedSync {
+  id: string;
+  conversation_url: string;
+  error_reason: string;
+  retry_count: number;
+  last_attempted_at: string;
+  created_at: string;
+}
+
+export interface FailedSyncsResponse {
+  failed_syncs: FailedSync[];
+  total: number;
+}
+
+export interface RetryFailedSyncResponse {
+  id: string;
+  conversation_url: string;
+  error_reason: string;
+  retry_count: number;
+  status: string;
+}
+
 const API_BASE = 'http://localhost:8000';
 
 export async function fetchConversations(): Promise<ConversationsResponse> {
@@ -78,6 +100,257 @@ export async function fetchSyncStatus(): Promise<SyncStatus> {
   const response = await fetch(`${API_BASE}/api/sync/status`);
   if (!response.ok) {
     throw new Error('Failed to fetch sync status');
+  }
+  return response.json();
+}
+
+export async function fetchFailedSyncs(): Promise<FailedSyncsResponse> {
+  const response = await fetch(`${API_BASE}/api/failed-syncs`);
+  if (!response.ok) {
+    throw new Error('Failed to fetch failed syncs');
+  }
+  return response.json();
+}
+
+export async function retryFailedSync(id: string): Promise<RetryFailedSyncResponse> {
+  const response = await fetch(`${API_BASE}/api/failed-syncs/${id}/retry`, {
+    method: 'POST',
+  });
+  if (!response.ok) {
+    throw new Error('Failed to retry sync');
+  }
+  return response.json();
+}
+
+// Ideas API
+
+export interface Idea {
+  id: string;
+  name: string;
+  status: 'active' | 'archived';
+  hypothesis: string;
+  created_at: string;
+  updated_at: string;
+  archived_at: string | null;
+}
+
+export interface IdeasResponse {
+  ideas: Idea[];
+  total: number;
+}
+
+export interface PlaybookConfig {
+  problem_hypothesis: string;
+  target_industries: string[];
+  job_titles: string[];
+  company_size: string;
+  geography: string;
+  qualification_criteria: string[];
+  discovery_questions: string[];
+  required_evidence: string[];
+  invitation_guidelines: string;
+  invitation_note_max_chars: number;
+  language: string;
+  tone: string;
+  disqualification_criteria: string[];
+  success_criteria: string[];
+}
+
+export interface PlaybookResponse {
+  idea_id: string;
+  version: number | null;
+  config: PlaybookConfig;
+}
+
+export async function fetchIdeas(): Promise<IdeasResponse> {
+  const response = await fetch(`${API_BASE}/api/ideas`);
+  if (!response.ok) {
+    throw new Error('Failed to fetch ideas');
+  }
+  return response.json();
+}
+
+export async function createIdea(name: string, hypothesis: string = ''): Promise<{ id: string; idea: Idea }> {
+  const response = await fetch(`${API_BASE}/api/ideas`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name, hypothesis }),
+  });
+  if (!response.ok) {
+    const error = await response.json();
+    throw new Error(error.error || 'Failed to create idea');
+  }
+  return response.json();
+}
+
+export async function updateIdea(id: string, name?: string, hypothesis?: string): Promise<{ id: string; idea: Idea }> {
+  const response = await fetch(`${API_BASE}/api/ideas/${id}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name, hypothesis }),
+  });
+  if (!response.ok) {
+    const error = await response.json();
+    throw new Error(error.error || 'Failed to update idea');
+  }
+  return response.json();
+}
+
+export async function archiveIdea(id: string): Promise<{ id: string; idea: Idea }> {
+  const response = await fetch(`${API_BASE}/api/ideas/${id}/archive`, {
+    method: 'POST',
+  });
+  if (!response.ok) {
+    const error = await response.json();
+    throw new Error(error.error || 'Failed to archive idea');
+  }
+  return response.json();
+}
+
+export async function fetchPlaybook(ideaId: string): Promise<PlaybookResponse> {
+  const response = await fetch(`${API_BASE}/api/ideas/${ideaId}/playbook`);
+  if (!response.ok) {
+    throw new Error('Failed to fetch playbook');
+  }
+  return response.json();
+}
+
+// Prospects API
+
+export interface Prospect {
+  prospect_id: string;
+  person_name: string | null;
+  person_title: string | null;
+  idea_name: string;
+  organization_name: string;
+  state: string;
+  do_not_contact: boolean;
+  person_linkedin_url: string | null;
+  fit_score: number | null;
+  icp_score: number | null;
+  business_need_score: number | null;
+  recency_score: number | null;
+  signal_strength_score: number | null;
+  message_count: number;
+}
+
+export interface ProspectsResponse {
+  prospects: Prospect[];
+  total: number;
+}
+
+export interface ProspectDetail {
+  prospect_id: string;
+  person_name: string | null;
+  person_title: string | null;
+  person_email: string | null;
+  person_linkedin_url: string | null;
+  idea_name: string;
+  organization_name: string;
+  state: string;
+  do_not_contact: boolean;
+  dnc_reason: string | null;
+  fit_score: number | null;
+  icp_score: number | null;
+  business_need_score: number | null;
+  recency_score: number | null;
+  signal_strength_score: number | null;
+  rationale: string | null;
+  review_reason: string | null;
+  messages: Message[];
+}
+
+export interface ProspectsListParams {
+  idea_id?: string;
+  state?: string;
+  min_fit_score?: number;
+}
+
+export async function fetchProspects(params: ProspectsListParams = {}): Promise<ProspectsResponse> {
+  const queryParams = new URLSearchParams();
+  if (params.idea_id) queryParams.append('idea_id', params.idea_id);
+  if (params.state) queryParams.append('state', params.state);
+  if (params.min_fit_score !== undefined) queryParams.append('min_fit_score', String(params.min_fit_score));
+
+  const url = queryParams.toString()
+    ? `${API_BASE}/api/prospects?${queryParams.toString()}`
+    : `${API_BASE}/api/prospects`;
+
+  const response = await fetch(url);
+  if (!response.ok) {
+    throw new Error('Failed to fetch prospects');
+  }
+  return response.json();
+}
+
+export async function fetchProspectDetail(prospectId: string): Promise<ProspectDetail> {
+  const response = await fetch(`${API_BASE}/api/prospects/${prospectId}`);
+  if (!response.ok) {
+    throw new Error('Failed to fetch prospect detail');
+  }
+  return response.json();
+}
+
+// Settings API (T12 / spec #26)
+
+export interface ModelProviderSettings {
+  provider: string;
+  api_key: string;
+  base_url: string;
+  model: string;
+}
+
+export interface ExtensionConfig {
+  selectors: Record<string, string>;
+  version: number;
+}
+
+export interface Settings {
+  model_provider: ModelProviderSettings;
+  extension_config: ExtensionConfig;
+  playbook_defaults: Record<string, unknown>;
+}
+
+export interface UpdateSettingsPayload {
+  model_provider?: Partial<ModelProviderSettings>;
+}
+
+export async function fetchSettings(): Promise<Settings> {
+  const response = await fetch(`${API_BASE}/api/settings`);
+  if (!response.ok) {
+    throw new Error('Failed to fetch settings');
+  }
+  return response.json();
+}
+
+export async function updateSettings(payload: UpdateSettingsPayload): Promise<{ success: boolean }> {
+  const response = await fetch(`${API_BASE}/api/settings`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    throw new Error('Failed to update settings');
+  }
+  return response.json();
+}
+
+export async function fetchExtensionConfig(): Promise<ExtensionConfig> {
+  const response = await fetch(`${API_BASE}/api/settings/extension-config`);
+  if (!response.ok) {
+    throw new Error('Failed to fetch extension config');
+  }
+  return response.json();
+}
+
+export async function updateExtensionConfig(selectors: Record<string, string>): Promise<ExtensionConfig> {
+  const response = await fetch(`${API_BASE}/api/settings/extension-config`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ selectors }),
+  });
+  if (!response.ok) {
+    throw new Error('Failed to update extension config');
   }
   return response.json();
 }
