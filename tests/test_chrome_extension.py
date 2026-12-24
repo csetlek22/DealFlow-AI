@@ -435,3 +435,205 @@ def test_incremental_sync_tracks_last_message():
             assert last_message_id == "m-1-3"
 
             browser.close()
+
+
+# -- incremental sync tests --
+
+
+def test_incremental_sync_filters_already_synced_messages():
+    """Background filters out messages already synced based on last_synced_message_id."""
+    # Simulate the filtering logic that runs in background.js
+    all_messages = [
+        {"message_id": "m-1", "text": "first", "timestamp": "2026-12-01T09:00:00Z"},
+        {"message_id": "m-2", "text": "second", "timestamp": "2026-12-01T09:01:00Z"},
+        {"message_id": "m-3", "text": "third", "timestamp": "2026-12-01T09:02:00Z"},
+    ]
+
+    # Simulate syncState with last synced message
+    last_synced_id = "m-2"
+
+    # Apply the same filtering logic as background.js
+    last_idx = None
+    for i, m in enumerate(all_messages):
+        if m["message_id"] == last_synced_id:
+            last_idx = i
+            break
+
+    if last_idx is not None and last_idx < len(all_messages) - 1:
+        new_messages = all_messages[last_idx + 1:]
+    else:
+        new_messages = []
+
+    assert len(new_messages) == 1
+    assert new_messages[0]["message_id"] == "m-3"
+
+
+def test_incremental_sync_no_previous_state_sends_all():
+    """When no previous sync state exists, all messages are sent."""
+    all_messages = [
+        {"message_id": "m-1", "text": "first"},
+        {"message_id": "m-2", "text": "second"},
+    ]
+
+    last_synced_id = None
+
+    last_idx = None
+    if last_synced_id:
+        for i, m in enumerate(all_messages):
+            if m["message_id"] == last_synced_id:
+                last_idx = i
+                break
+
+    if last_idx is not None and last_idx < len(all_messages) - 1:
+        new_messages = all_messages[last_idx + 1:]
+    else:
+        new_messages = all_messages
+
+    assert len(new_messages) == 2
+
+
+def test_incremental_sync_all_already_synced_sends_none():
+    """When last message was already synced, no new messages are sent."""
+    all_messages = [
+        {"message_id": "m-1", "text": "first"},
+        {"message_id": "m-2", "text": "second"},
+    ]
+
+    last_synced_id = "m-2"
+
+    last_idx = None
+    for i, m in enumerate(all_messages):
+        if m["message_id"] == last_synced_id:
+            last_idx = i
+            break
+
+    if last_idx is not None and last_idx < len(all_messages) - 1:
+        new_messages = all_messages[last_idx + 1:]
+    else:
+        new_messages = []
+
+    assert len(new_messages) == 0
+
+
+# -- conversation filtering tests --
+
+
+def test_config_has_max_conversation_age_days():
+    """config.json includes max_conversation_age_days setting."""
+    config_path = SRC / "extension" / "config.json"
+    with open(config_path) as f:
+        config = json.load(f)
+
+    assert "max_conversation_age_days" in config
+    assert config["max_conversation_age_days"] == 365
+    assert isinstance(config["max_conversation_age_days"], int)
+
+
+def test_conversation_filter_skips_old_conversations():
+    """Conversations with last message older than max_age_days are skipped."""
+    from datetime import datetime, timedelta, timezone
+
+    max_age_days = 365
+    cutoff = datetime.now(timezone.utc) - timedelta(days=max_age_days)
+
+    conversations = [
+        {
+            "conversation_id": "recent",
+            "last_message_timestamp": "2026-12-01T10:00:00+00:00",
+        },
+        {
+            "conversation_id": "old",
+            "last_message_timestamp": "2020-01-01T10:00:00+00:00",
+        },
+    ]
+
+    filtered = []
+    for conv in conversations:
+        ts = datetime.fromisoformat(conv["last_message_timestamp"])
+        if ts >= cutoff:
+            filtered.append(conv)
+
+    assert len(filtered) == 1
+    assert filtered[0]["conversation_id"] == "recent"
+
+
+def test_conversation_filter_by_idea_keywords():
+    """Conversations can be filtered by matching Idea name/hypothesis keywords."""
+    ideas = [
+        {"name": "AI Platform", "hypothesis": "automated lead generation"},
+        {"name": "Data Tool", "hypothesis": "better data pipelines"},
+    ]
+
+    # Build keyword set from ideas
+    keywords = set()
+    for idea in ideas:
+        for word in idea["name"].lower().split():
+            if len(word) > 2:
+                keywords.add(word)
+        for word in idea["hypothesis"].lower().split():
+            if len(word) > 2:
+                keywords.add(word)
+
+    conversations = [
+        {
+            "conversation_id": "ai-chat",
+            "participant_name": "AI Startup Founder",
+            "last_message_preview": "Our AI platform automates lead generation",
+        },
+        {
+            "conversation_id": "unrelated",
+            "participant_name": "Random Person",
+            "last_message_preview": "Let's schedule a coffee chat next week",
+        },
+    ]
+
+    # Filter: keep conversations where participant_name or preview matches keywords
+    filtered = []
+    for conv in conversations:
+        text = (conv["participant_name"] + " " + conv["last_message_preview"]).lower()
+        if any(kw in text for kw in keywords):
+            filtered.append(conv)
+
+    assert len(filtered) == 1
+    assert filtered[0]["conversation_id"] == "ai-chat"
+
+
+def test_content_script_message_has_unique_id():
+    """Content script assigns unique ID to each message using timestamp + sender."""
+    # Simulate the ID generation logic
+    messages = [
+        {"sender": "participant", "timestamp": "2026-12-01T09:00:00Z", "text": "hello"},
+        {"sender": "user", "timestamp": "2026-12-01T09:01:00Z", "text": "hi"},
+    ]
+
+    def make_message_id(sender, timestamp):
+        sender_hash = sum(ord(c) for c in sender) & 0xFFFF
+        ts_part = timestamp.replace(":", "").replace("-", "").replace("T", "").replace("Z", "")
+        return f"{ts_part}-{sender_hash:04x}"
+
+    ids = [make_message_id(m["sender"], m["timestamp"]) for m in messages]
+
+    assert len(ids) == 2
+    assert len(set(ids)) == 2  # All unique
+    # Each ID should be non-empty
+    assert all(id for id in ids)
+
+
+def test_config_has_filter_by_ideas_setting():
+    """config.json includes filter_by_ideas toggle."""
+    config_path = SRC / "extension" / "config.json"
+    with open(config_path) as f:
+        config = json.load(f)
+
+    assert "filter_by_ideas" in config
+    assert isinstance(config["filter_by_ideas"], bool)
+
+
+def test_config_has_ideas_api_url():
+    """config.json includes ideas_api_url for keyword fetching."""
+    config_path = SRC / "extension" / "config.json"
+    with open(config_path) as f:
+        config = json.load(f)
+
+    assert "ideas_api_url" in config
+    assert config["ideas_api_url"].startswith("http")

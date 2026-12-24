@@ -3,7 +3,13 @@
 const API_BASE = "http://localhost:8000";
 
 // Track last synced message per conversation for incremental sync
+// Stored in chrome.storage.local for persistence across sessions
 let syncState = {};
+
+// Load sync state from storage on startup
+chrome.storage.local.get(["syncState"], (result) => {
+  syncState = result.syncState || {};
+});
 
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (request.type === "SYNC_DATA") {
@@ -49,19 +55,42 @@ async function handleSyncData(data, tab) {
   // Sync the active conversation (the one with messages)
   if (data.activeConversation && data.messages.length > 0) {
     const conv = data.activeConversation;
-    try {
-      const response = await postToBackend(conv, data.messages);
-      results.synced += response.saved || 0;
-      if (response.failed_syncs) {
-        results.failed_syncs.push(...response.failed_syncs);
-        results.failed += response.failed_syncs.length;
+    const convUrl = conv.conversation_url;
+
+    // Incremental sync: filter out already-synced messages
+    const lastSyncedId = syncState[convUrl] || null;
+    let messagesToSend = data.messages;
+
+    if (lastSyncedId) {
+      const lastIdx = data.messages.findIndex(m => m.message_id === lastSyncedId);
+      if (lastIdx !== -1 && lastIdx < data.messages.length - 1) {
+        messagesToSend = data.messages.slice(lastIdx + 1);
+      } else if (lastIdx === data.messages.length - 1) {
+        // All messages already synced
+        messagesToSend = [];
       }
-    } catch (error) {
-      results.failed += 1;
-      results.failed_syncs.push({
-        conversation_url: conv.conversation_url,
-        error_reason: error.message
-      });
+    }
+
+    if (messagesToSend.length > 0) {
+      try {
+        const response = await postToBackend(conv, messagesToSend);
+        results.synced += response.saved || 0;
+        if (response.failed_syncs) {
+          results.failed_syncs.push(...response.failed_syncs);
+          results.failed += response.failed_syncs.length;
+        }
+
+        // Update sync state with the latest message ID
+        const latestMsg = data.messages[data.messages.length - 1];
+        syncState[convUrl] = latestMsg.message_id;
+        chrome.storage.local.set({ syncState });
+      } catch (error) {
+        results.failed += 1;
+        results.failed_syncs.push({
+          conversation_url: convUrl,
+          error_reason: error.message
+        });
+      }
     }
   }
 

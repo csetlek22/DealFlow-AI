@@ -8,5 +8,8 @@
   "message_timestamp": "[data-sent-at]",
   "message_is_outgoing": "[data-direction='outbound']",
   "participant_name": "[data-participant-name]",
-  "participant_linkedin_url": "[data-profile-url]"
+  "participant_linkedin_url": "[data-profile-url]",
+  "max_conversation_age_days": 365,
+  "filter_by_ideas": true,
+  "ideas_api_url": "http://localhost:8000/api/ideas"
 }
