@@ -13,6 +13,8 @@ const mockFetchDraft = api.fetchDraft as jest.MockedFunction<typeof api.fetchDra
 const mockFetchSyncStatus = api.fetchSyncStatus as jest.MockedFunction<typeof api.fetchSyncStatus>;
 const mockFetchFailedSyncs = api.fetchFailedSyncs as jest.MockedFunction<typeof api.fetchFailedSyncs>;
 const mockRetryFailedSync = api.retryFailedSync as jest.MockedFunction<typeof api.retryFailedSync>;
+const mockFetchIdeas = api.fetchIdeas as jest.MockedFunction<typeof api.fetchIdeas>;
+const mockReclassifyConversation = api.reclassifyConversation as jest.MockedFunction<typeof api.reclassifyConversation>;
 const mockTriggerSync = extension.triggerSync as jest.MockedFunction<typeof extension.triggerSync>;
 const mockOpenConversationUrl = extension.openConversationUrl as jest.MockedFunction<typeof extension.openConversationUrl>;
 
@@ -41,6 +43,7 @@ describe('ConversationsPage', () => {
       prospect_id: 'p1',
       person_name: 'John Doe',
       person_title: 'CEO',
+      idea_id: 'idea1',
       idea_name: 'Test Idea',
       organization_name: 'Test Org',
       state: 'AWAITING_REPLY',
@@ -76,6 +79,18 @@ describe('ConversationsPage', () => {
       status: 'pending_retry',
       retry_count: 0,
       error_reason: 'Selector not found',
+    });
+    mockFetchIdeas.mockResolvedValue({
+      ideas: [
+        { id: 'idea1', name: 'Test Idea', status: 'active', hypothesis: '', created_at: '', updated_at: '', archived_at: null },
+        { id: 'idea2', name: 'Other Idea', status: 'active', hypothesis: '', created_at: '', updated_at: '', archived_at: null },
+      ],
+      total: 2,
+    });
+    mockReclassifyConversation.mockResolvedValue({
+      prospect_id: 'p1',
+      old_idea_id: 'idea1',
+      new_idea_id: 'idea2',
     });
     mockTriggerSync.mockResolvedValue({ synced: 0, failed: 0 });
     mockOpenConversationUrl.mockImplementation(() => {});
@@ -174,6 +189,7 @@ describe('ConversationsPage - Failed Syncs', () => {
       prospect_id: 'p1',
       person_name: 'John Doe',
       person_title: 'CEO',
+      idea_id: 'idea1',
       idea_name: 'Test Idea',
       organization_name: 'Test Org',
       state: 'AWAITING_REPLY',
@@ -185,6 +201,12 @@ describe('ConversationsPage - Failed Syncs', () => {
     mockFetchSyncStatus.mockResolvedValue({
       last_synced_at: '2024-01-01T00:00:00Z',
       conversation_count: 1,
+    });
+    mockFetchIdeas.mockResolvedValue({
+      ideas: [
+        { id: 'idea1', name: 'Test Idea', status: 'active', hypothesis: '', created_at: '', updated_at: '', archived_at: null },
+      ],
+      total: 1,
     });
     mockTriggerSync.mockResolvedValue({ synced: 0, failed: 0 });
     mockOpenConversationUrl.mockImplementation(() => {});
@@ -327,5 +349,93 @@ describe('ConversationsPage - Failed Syncs', () => {
     await userEvent.click(retryButton);
 
     expect(mockRetryFailedSync).toHaveBeenCalledWith('fs1');
+  });
+});
+
+describe('ConversationsPage - Reclassify', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockFetchConversations.mockResolvedValue({
+      conversations: [
+        {
+          prospect_id: 'p1',
+          person_name: 'John Doe',
+          person_title: 'CEO',
+          idea_name: 'Test Idea',
+          organization_name: 'Test Org',
+          state: 'AWAITING_REPLY',
+          do_not_contact: false,
+          last_message_preview: null,
+          message_count: 0,
+        },
+      ],
+      total: 1,
+    });
+    mockFetchConversationDetail.mockResolvedValue({
+      prospect_id: 'p1',
+      person_name: 'John Doe',
+      person_title: 'CEO',
+      idea_id: 'idea1',
+      idea_name: 'Test Idea',
+      organization_name: 'Test Org',
+      state: 'AWAITING_REPLY',
+      do_not_contact: false,
+      person_linkedin_url: 'https://linkedin.com/in/johndoe',
+      messages: [],
+    });
+    mockFetchDraft.mockRejectedValue(new Error('No draft'));
+    mockFetchSyncStatus.mockResolvedValue({
+      last_synced_at: '2024-01-01T00:00:00Z',
+      conversation_count: 1,
+    });
+    mockFetchFailedSyncs.mockResolvedValue({
+      failed_syncs: [],
+      total: 0,
+    });
+    mockFetchIdeas.mockResolvedValue({
+      ideas: [
+        { id: 'idea1', name: 'Test Idea', status: 'active', hypothesis: '', created_at: '', updated_at: '', archived_at: null },
+        { id: 'idea2', name: 'Other Idea', status: 'active', hypothesis: '', created_at: '', updated_at: '', archived_at: null },
+      ],
+      total: 2,
+    });
+    mockReclassifyConversation.mockResolvedValue({
+      prospect_id: 'p1',
+      old_idea_id: 'idea1',
+      new_idea_id: 'idea2',
+    });
+    mockTriggerSync.mockResolvedValue({ synced: 0, failed: 0 });
+    mockOpenConversationUrl.mockImplementation(() => {});
+  });
+
+  it('renders the idea dropdown with active ideas', async () => {
+    render(<ConversationsPage />);
+
+    await waitFor(() => {
+      expect(screen.getByText('John Doe')).toBeInTheDocument();
+    });
+
+    const select = screen.getByRole('combobox') as HTMLSelectElement;
+    expect(select).toBeInTheDocument();
+    expect(select.value).toBe('idea1');
+
+    const options = Array.from(select.querySelectorAll('option'));
+    expect(options.length).toBe(2);
+    expect(options[0].textContent).toBe('Test Idea');
+    expect(options[1].textContent).toBe('Other Idea');
+  });
+
+  it('calls reclassifyConversation when idea is changed', async () => {
+    const user = userEvent.setup();
+    render(<ConversationsPage />);
+
+    await waitFor(() => {
+      expect(screen.getByText('John Doe')).toBeInTheDocument();
+    });
+
+    const select = screen.getByRole('combobox') as HTMLSelectElement;
+    await user.selectOptions(select, 'idea2');
+
+    expect(mockReclassifyConversation).toHaveBeenCalledWith('p1', 'idea2');
   });
 });

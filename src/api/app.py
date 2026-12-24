@@ -139,6 +139,7 @@ def _upsert_sync_state(
     status: str,
     idea_id: Optional[str] = None,
     last_synced_message_id: Optional[str] = None,
+    prospect_id: Optional[str] = None,
 ):
     """Create or update the sync state for a conversation."""
     ts = now_iso()
@@ -151,8 +152,8 @@ def _upsert_sync_state(
         conn.execute(
             "INSERT INTO conversation_sync_state "
             "(id, conversation_url, last_synced_message_id, last_synced_at, "
-            " idea_id, status, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            " idea_id, status, prospect_id, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 new_ulid(),
                 conversation_url,
@@ -160,6 +161,7 @@ def _upsert_sync_state(
                 ts,
                 idea_id,
                 status,
+                prospect_id,
                 ts,
                 ts,
             ),
@@ -169,12 +171,14 @@ def _upsert_sync_state(
             "UPDATE conversation_sync_state SET "
             "last_synced_message_id = COALESCE(?, last_synced_message_id), "
             "last_synced_at = ?, idea_id = COALESCE(?, idea_id), "
+            "prospect_id = COALESCE(?, prospect_id), "
             "status = ?, updated_at = ? "
             "WHERE id = ?",
             (
                 last_synced_message_id,
                 ts,
                 idea_id,
+                prospect_id,
                 status,
                 ts,
                 existing["id"],
@@ -305,15 +309,18 @@ async def _handle_sync(conn, req: SyncRequest) -> SyncResponse:
     if prospect is not None:
         status = "active"
         classified_idea_id = prospect["idea_id"]
+        prospect_id = prospect["id"]
     else:
         status = "unclassified"
         classified_idea_id = None
+        prospect_id = None
 
     _upsert_sync_state(
         conn,
         conversation_url=req.conversation_url,
         status=status,
         idea_id=classified_idea_id,
+        prospect_id=prospect_id,
     )
     conn.commit()
 
@@ -428,6 +435,7 @@ def create_app(conn) -> FastAPI:
             "prospect_id": row["prospect_id"],
             "person_name": row["person_name"],
             "person_title": row["person_title"],
+            "idea_id": row["idea_id"],
             "idea_name": row["idea_name"],
             "organization_name": row["organization_name"],
             "state": row["state"],
@@ -458,6 +466,24 @@ def create_app(conn) -> FastAPI:
             "content": latest["content"],
             "created_at": latest["created_at"],
         }
+
+    @app.put("/api/conversations/{prospect_id}/reclassify")
+    async def reclassify_conversation(prospect_id: str, req: dict):
+        """Reclassify a conversation to a different Idea."""
+        idea_id = req.get("idea_id")
+        if not idea_id:
+            return JSONResponse(status_code=400, content={"error": "idea_id is required"})
+
+        try:
+            result = identity_service.reclassify_conversation(
+                conn,
+                prospect_id=prospect_id,
+                new_idea_id=idea_id,
+                actor="user",
+            )
+            return result
+        except ValueError as e:
+            return JSONResponse(status_code=404, content={"error": str(e)})
 
     @app.get("/api/sync/status")
     async def sync_status():

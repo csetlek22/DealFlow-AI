@@ -20,6 +20,7 @@ from domain.connection_state import (
 from domain.dedup import DedupResolutionError, person_dedup_key
 from services import dnc as dnc_guard
 from services import guards
+from storage.ids import now_iso
 from storage.repositories import audit as audit_repo
 from storage.repositories import dedup_reviews as dedup_reviews_repo
 from storage.repositories import ideas as ideas_repo
@@ -185,6 +186,58 @@ def block_person(conn, *, person_id, actor="user"):
 
 
 # --- prospects ---
+
+
+def reclassify_conversation(conn, *, prospect_id, new_idea_id, actor="user"):
+    """Reassign a conversation (prospect) to a different Idea.
+
+    Updates the prospect's idea_id and the conversation_sync_state.idea_id.
+    Writes an audit event. Raises ValueError if prospect or idea not found.
+    """
+    prospect = prospects_repo.get_prospect(conn, prospect_id)
+    if prospect is None:
+        raise ValueError(f"Prospect not found: {prospect_id}")
+
+    idea = ideas_repo.get_idea(conn, new_idea_id)
+    if idea is None:
+        raise ValueError(f"Idea not found: {new_idea_id}")
+
+    old_idea_id = prospect["idea_id"]
+    try:
+        # Update prospect's idea_id
+        ts = now_iso()
+        conn.execute(
+            "UPDATE prospects SET idea_id = ?, updated_at = ? WHERE id = ?",
+            (new_idea_id, ts, prospect_id),
+        )
+        # Update conversation_sync_state.idea_id if a row exists for this prospect
+        conn.execute(
+            "UPDATE conversation_sync_state SET idea_id = ?, updated_at = ? "
+            "WHERE prospect_id = ?",
+            (new_idea_id, ts, prospect_id),
+        )
+        audit_repo.write_audit(
+            conn,
+            entity_type="prospect",
+            entity_id=prospect_id,
+            action="prospect_reclassified",
+            actor=actor,
+            metadata={
+                "old_idea_id": old_idea_id,
+                "new_idea_id": new_idea_id,
+            },
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+    return {
+        "prospect_id": prospect_id,
+        "old_idea_id": old_idea_id,
+        "new_idea_id": new_idea_id,
+    }
+
 
 def attach_person_to_idea(
     conn,

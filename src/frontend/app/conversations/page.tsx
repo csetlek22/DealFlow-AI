@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
-import { Conversation, ConversationDetail, Draft, FailedSync, SyncStatus, fetchConversations, fetchConversationDetail, fetchDraft, fetchFailedSyncs, fetchSyncStatus, retryFailedSync } from '../../lib/api';
+import { Conversation, ConversationDetail, Draft, FailedSync, Idea, SyncStatus, fetchConversations, fetchConversationDetail, fetchDraft, fetchFailedSyncs, fetchIdeas, fetchSyncStatus, reclassifyConversation, retryFailedSync } from '../../lib/api';
 import { openConversationUrl, triggerSync } from '../../lib/extension';
 
 export default function ConversationsPage() {
@@ -17,6 +17,9 @@ export default function ConversationsPage() {
   const [syncError, setSyncError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [ideas, setIdeas] = useState<Idea[]>([]);
+  const [reclassifying, setReclassifying] = useState(false);
+  const [reclassifyMessage, setReclassifyMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   const loadConversations = useCallback(async () => {
     try {
@@ -41,9 +44,19 @@ export default function ConversationsPage() {
     }
   }, []);
 
+  const loadIdeas = useCallback(async () => {
+    try {
+      const data = await fetchIdeas();
+      setIdeas(data.ideas.filter((i) => i.status === 'active'));
+    } catch {
+      // Ideas are needed for reclassification but not critical for rendering.
+    }
+  }, []);
+
   useEffect(() => {
     loadConversations();
     loadFailedSyncs();
+    loadIdeas();
   }, []);
 
   useEffect(() => {
@@ -101,6 +114,27 @@ export default function ConversationsPage() {
       }
     } catch (err) {
       console.error('Copy failed', err);
+    }
+  };
+
+  const handleReclassify = async (newIdeaId: string) => {
+    if (!detail || !newIdeaId || newIdeaId === detail.idea_id) return;
+    setReclassifying(true);
+    setReclassifyMessage(null);
+    try {
+      await reclassifyConversation(detail.prospect_id, newIdeaId);
+      setReclassifyMessage({ type: 'success', text: 'Reclassified successfully.' });
+      // Refresh detail and conversation list to reflect new idea
+      const updatedDetail = await fetchConversationDetail(detail.prospect_id);
+      setDetail(updatedDetail);
+      await loadConversations();
+    } catch (err) {
+      setReclassifyMessage({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Reclassify failed',
+      });
+    } finally {
+      setReclassifying(false);
     }
   };
 
@@ -192,8 +226,33 @@ export default function ConversationsPage() {
               <h2>{detail.person_name || '(no person)'}</h2>
               <p style={styles.meta}>
                 {detail.person_title && `${detail.person_title} | `}
-                {detail.idea_name} - {detail.organization_name} | State: {detail.state}
+                <strong>Idea:</strong>{' '}
+                <select
+                  value={detail.idea_id}
+                  onChange={(e) => handleReclassify(e.target.value)}
+                  disabled={reclassifying}
+                  style={styles.ideaSelect}
+                >
+                  {ideas.map((idea) => (
+                    <option key={idea.id} value={idea.id}>
+                      {idea.name}
+                    </option>
+                  ))}
+                </select>
+                {' | '}
+                {detail.organization_name} | State: {detail.state}
               </p>
+              {reclassifyMessage && (
+                <div
+                  style={
+                    reclassifyMessage.type === 'success'
+                      ? styles.successMessage
+                      : styles.errorMessage
+                  }
+                >
+                  {reclassifyMessage.text}
+                </div>
+              )}
 
               <div style={styles.copyAndOpenSection}>
                 {draft && (
@@ -278,6 +337,29 @@ const styles: Record<string, React.CSSProperties> = {
   listItem: { padding: '0.75rem', borderBottom: '1px solid #eee', cursor: 'pointer', display: 'flex', flexDirection: 'column', gap: '0.25rem' },
   listItemActive: { background: '#f0f7ff', borderLeft: '3px solid #0070f3' },
   meta: { color: '#666', fontSize: '0.8rem' },
+  ideaSelect: {
+    fontSize: '0.8rem',
+    padding: '2px 4px',
+    borderRadius: '3px',
+    border: '1px solid #ccc',
+    background: '#fff',
+  },
+  successMessage: {
+    color: '#155724',
+    background: '#d4edda',
+    padding: '0.4rem 0.6rem',
+    borderRadius: '4px',
+    fontSize: '0.85rem',
+    marginBottom: '0.5rem',
+  },
+  errorMessage: {
+    color: '#721c24',
+    background: '#f8d7da',
+    padding: '0.4rem 0.6rem',
+    borderRadius: '4px',
+    fontSize: '0.85rem',
+    marginBottom: '0.5rem',
+  },
   preview: { color: '#888', fontSize: '0.8rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
   badge: { color: '#0070f3', fontSize: '0.75rem', fontWeight: 600 },
   detail: { paddingLeft: '1rem' },

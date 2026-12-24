@@ -28,6 +28,7 @@ export interface ConversationDetail {
   prospect_id: string;
   person_name: string | null;
   person_title: string | null;
+  idea_id: string;
   idea_name: string;
   organization_name: string;
   state: string;
@@ -118,6 +119,25 @@ export async function retryFailedSync(id: string): Promise<RetryFailedSyncRespon
   });
   if (!response.ok) {
     throw new Error('Failed to retry sync');
+  }
+  return response.json();
+}
+
+export interface ReclassifyResponse {
+  prospect_id: string;
+  old_idea_id: string;
+  new_idea_id: string;
+}
+
+export async function reclassifyConversation(prospectId: string, ideaId: string): Promise<ReclassifyResponse> {
+  const response = await fetch(`${API_BASE}/api/conversations/${prospectId}/reclassify`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ idea_id: ideaId }),
+  });
+  if (!response.ok) {
+    const err = await response.json();
+    throw new Error(err.error || 'Failed to reclassify conversation');
   }
   return response.json();
 }
