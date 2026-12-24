@@ -15,7 +15,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-from services import conversation_service, identity_service
+from services import conversation_service, identity_service, matching_service
 from storage.ids import new_ulid, now_iso
 
 
@@ -147,7 +147,28 @@ async def _handle_sync(conn, req: SyncRequest) -> SyncResponse:
     """Process a sync request: record messages, update state, return counts."""
     saved = 0
     duplicates = 0
+
+    # Resolve prospect by LinkedIn URL using the matching service.
+    # If no prospect exists, auto-create one using the default idea.
     prospect = _find_prospect_by_linkedin(conn, req.participant_linkedin_url)
+
+    if prospect is None:
+        # No existing prospect. Try to create one using the matching service.
+        default_idea_id = matching_service.get_default_idea(conn)
+        if default_idea_id is not None:
+            try:
+                match_result = matching_service.match_or_create_prospect(
+                    conn,
+                    linkedin_url=req.participant_linkedin_url,
+                    name=req.participant_name,
+                    idea_id=default_idea_id,
+                )
+                # Fetch the newly created prospect.
+                from storage.repositories import prospects as prospects_repo
+                prospect = prospects_repo.get_prospect(conn, match_result["prospect_id"])
+            except Exception:
+                # If matching fails, leave prospect as None (unclassified).
+                pass
 
     for msg in req.messages:
         source_event_key = _make_source_event_key(
