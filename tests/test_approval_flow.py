@@ -604,89 +604,9 @@ def test_write_cap_must_be_positive(conn):
         )
 
 
-# --- AC: pending approvals are visible on the Daily Run page with
-# per-message approve/edit (plus reject/expire) actions ---
-
-
-def test_daily_run_page_shows_pending_approvals_and_approves_from_there(
-    tmp_path, monkeypatch
-):
-    db_path = str(tmp_path / "dealflow.db")
-    seed_conn = connect(db_path)
-    try:
-        _, _, prospect_id = _seed(
-            seed_conn,
-            name="Jane Doe",
-            profile_url="https://www.linkedin.com/in/jane-doe",
-            domain="janedoe.example",
-        )
-        model = FakeModel([_batch((prospect_id, "How many quotes a week?"))])
-        daily_run_service.run_daily(
-            seed_conn, client=FakeLinkedInClient(), model=model
-        )
-    finally:
-        seed_conn.close()
-
-    import storage.db as db_module
-
-    import ui.daily_run as page
-
-    monkeypatch.setattr(page, "connect", lambda: db_module.connect(db_path))
-
-    from streamlit.testing.v1 import AppTest
-
-    at = AppTest.from_file(str(SRC / "pages" / "7_Daily_Run.py"))
-    at.run()
-
-    assert not at.exception
-    assert any("Pending approvals" in h.value for h in at.subheader)
-    labels = [b.label for b in at.button]
-    assert "Approve" in labels
-    assert "Save edit" in labels
-    assert "Reject" in labels
-    # Full per-person context is on screen: who, what, and the message.
-    shown = " ".join(
-        [m.value for m in at.markdown] + [t.value for t in at.text]
-    )
-    assert "Jane Doe" in shown
-    assert "How many quotes a week?" in shown
-
-    # The operator approves from the page; the decision lands in SQLite.
-    [b for b in at.button if b.label == "Approve"][0].click().run()
-    assert not at.exception
-    conn = db_module.connect(db_path)
-    try:
-        row = conn.execute(
-            "SELECT status, approved_at FROM reply_drafts"
-        ).fetchone()
-        actions = [
-            r["action"]
-            for r in conn.execute(
-                "SELECT action FROM audit_events WHERE entity_type = 'reply_draft'"
-            )
-        ]
-    finally:
-        conn.close()
-    assert row["status"] == "approved"
-    assert row["approved_at"]
-    assert actions == ["reply_draft_approved"]
-
-
-def test_daily_run_page_renders_empty_approval_queue(tmp_path, monkeypatch):
-    db_path = str(tmp_path / "dealflow.db")
-    connect(db_path).close()
-
-    import storage.db as db_module
-
-    import ui.daily_run as page
-
-    monkeypatch.setattr(page, "connect", lambda: db_module.connect(db_path))
-
-    from streamlit.testing.v1 import AppTest
-
-    at = AppTest.from_file(str(SRC / "pages" / "7_Daily_Run.py"))
-    at.run()
-
-    assert not at.exception
-    assert any("Pending approvals" in h.value for h in at.subheader)
-    assert not [b for b in at.button if b.label == "Approve"]
+# --- AC: pending approvals are visible and actionable ---
+#
+# The Streamlit Daily Run page that rendered the approval queue has been
+# removed (replaced by the Next.js frontend). The service-level behavior
+# under that page — list/edit/reject/expire approvals — is still covered
+# by the pure tests above.

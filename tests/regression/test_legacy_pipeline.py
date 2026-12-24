@@ -16,7 +16,6 @@ rather than duplicated here.
 """
 
 import sys
-import types
 from pathlib import Path
 
 import pytest
@@ -270,123 +269,7 @@ def test_pipeline_runs_to_approval_without_sending_or_crm_write(monkeypatch):
     assert crm_writes == [], crm_writes
 
 
-class _FakeUIApp:
-    """Stand-in for the compiled graph used by ``app.py``."""
-
-    def __init__(self, state):
-        self.state = state
-        self.updates = []
-
-    def get_state(self, config):
-        return types.SimpleNamespace(values=dict(self.state), next=())
-
-    def update_state(self, config, values, as_node=None):
-        self.updates.append((dict(values), as_node))
-        for key, value in values.items():
-            if isinstance(value, dict) and isinstance(self.state.get(key), dict):
-                self.state[key] = {**self.state[key], **value}
-            else:
-                self.state[key] = value
-
-    def stream(self, initial_state, config):
-        return iter(())
-
-
-def _install_fake_ui(monkeypatch):
-    sent = []
-    crm = []
-
-    state = {
-        "analysis": {
-            "fit_score": 8,
-            "icp_score": 3,
-            "business_need_score": 2,
-            "recency_score": 1,
-            "signal_strength_score": 1,
-            "signal": "hiring",
-            "rationale": "growing",
-            "signal_category": "hiring",
-        },
-        "contact": {
-            "contact_name": "Jane Doe",
-            "title": "COO",
-            "contact_email": "jane@acme.com",
-        },
-        "company_research": {},
-        "source_urls": [],
-        "draft_email": {
-            "subject": "Quick question about Acme's operations",
-            "body": "Hi Jane, saw your operations hiring push. Worth a chat?",
-        },
-        "human_feedback": "",
-        "approved": False,
-        "final_status": "",
-    }
-
-    fake_app = _FakeUIApp(state)
-
-    orchestrator = types.ModuleType("orchestrator")
-    orchestrator.app = fake_app
-    orchestrator.AgentState = dict
-    orchestrator.QUALIFIED_SCORE = 6
-    orchestrator.generate_leads = lambda profile: ["Acme Corp"]
-
-    def crm_node(current_state):
-        crm.append(dict(current_state))
-        return {"final_status": "Saved to CRM"}
-
-    orchestrator.crm_node = crm_node
-
-    email_service = types.ModuleType("email_service")
-    email_service.send_email = lambda to, subject, body: sent.append(
-        (to, subject, body)
-    )
-
-    monkeypatch.setitem(sys.modules, "orchestrator", orchestrator)
-    monkeypatch.setitem(sys.modules, "email_service", email_service)
-    return sent, crm, fake_app.updates, state
-
-
-def test_send_and_crm_are_gated_behind_human_approval(monkeypatch):
-    from streamlit.testing.v1 import AppTest
-
-    sent, crm, updates, state = _install_fake_ui(monkeypatch)
-
-    at = AppTest.from_file(str(SRC / "app.py"), default_timeout=60).run()
-    at.session_state["batch_companies"] = ["Acme Corp"]
-    at.session_state["threads"] = {"Acme Corp": THREAD_ID}
-    at.run()
-
-    assert not at.exception, [e.value for e in at.exception]
-
-    # Before approval the send/save actions are inert and disabled.
-    send = at.button(key=f"send_{THREAD_ID}")
-    save = at.button(key=f"save_{THREAD_ID}")
-    assert send.disabled and save.disabled
-    assert sent == []
-    assert crm == []
-
-    # Explicit human approval unlocks the actions.
-    at.button(key=f"approve_{THREAD_ID}").click()
-    at.run()
-
-    assert not at.exception, [e.value for e in at.exception]
-    assert state["approved"] is True
-    assert any(values.get("approved") for values, _ in updates)
-    assert not at.button(key=f"send_{THREAD_ID}").disabled
-    assert not at.button(key=f"save_{THREAD_ID}").disabled
-    assert sent == []  # approval alone does not send
-
-    # Send uses the current draft/recipient and only then persists to the CRM.
-    at.button(key=f"send_{THREAD_ID}").click()
-    at.run()
-
-    assert not at.exception, [e.value for e in at.exception]
-    assert sent == [
-        (
-            "jane@acme.com",
-            "Quick question about Acme's operations",
-            "Hi Jane, saw your operations hiring push. Worth a chat?",
-        )
-    ]
-    assert len(crm) == 1
+# test_send_and_crm_are_gated_behind_human_approval removed:
+# exercised the deleted Streamlit src/app.py home page.
+# The underlying LangGraph interrupt gate is still covered by
+# test_pipeline_runs_to_approval_without_sending_or_crm_write above.

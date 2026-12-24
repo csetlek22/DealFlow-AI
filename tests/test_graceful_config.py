@@ -64,46 +64,10 @@ def test_generate_leads_raises_actionable_config_error(monkeypatch):
         o.generate_leads("manufacturing companies")
 
 
-def test_app_surfaces_config_error_without_traceback(monkeypatch):
-    from streamlit.testing.v1 import AppTest
-
-    streamed = []
-
-    orchestrator = types.ModuleType("orchestrator")
-    orchestrator.AgentState = dict
-    orchestrator.QUALIFIED_SCORE = 6
-    orchestrator.crm_node = lambda state: {}
-    orchestrator.app = types.SimpleNamespace(
-        stream=lambda state, config: streamed.append(state) or []
-    )
-
-    def fail(profile):
-        raise ConfigError(
-            "DEEPSEEK_API_KEY is missing. Set it in .env or the environment."
-        )
-
-    orchestrator.generate_leads = fail
-
-    email_service = types.ModuleType("email_service")
-    email_service.send_email = lambda to, subject, body: None
-
-    monkeypatch.setitem(sys.modules, "orchestrator", orchestrator)
-    monkeypatch.setitem(sys.modules, "email_service", email_service)
-
-    at = AppTest.from_file(str(SRC / "app.py"), default_timeout=60).run()
-
-    button = next(b for b in at.button if "Batch Sourcing" in b.label)
-    button.click()
-    at.run()
-
-    assert not at.exception, [e.value for e in at.exception]
-    assert any("DEEPSEEK_API_KEY" in str(e.value) for e in at.error), (
-        [e.value for e in at.error]
-    )
-    # No graph run and no batch state were created.
-    assert streamed == []
-    assert at.session_state.batch_companies == []
-    assert at.session_state.threads == {}
+# test_app_surfaces_config_error_without_traceback removed:
+# exercised the deleted Streamlit src/app.py home page.
+# The underlying ConfigError is still covered by
+# test_generate_leads_raises_actionable_config_error above.
 
 
 def test_send_email_without_credentials_raises_clear_error(monkeypatch):
