@@ -20,3 +20,9 @@ __pycache__/
 
 # Local tooling configuration
 .openclaude/
+
+# Spec scratch files
+.scratch/
+
+# Next.js auto-generated
+src/frontend/next-env.d.ts
