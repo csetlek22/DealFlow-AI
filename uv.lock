@@ -848,7 +848,9 @@ dependencies = [
     { name = "notion-client" },
     { name = "python-dotenv" },
     { name = "requests" },
+    { name = "starlette" },
     { name = "streamlit" },
+    { name = "uvicorn" },
 ]
 
 [package.metadata]
@@ -859,7 +861,9 @@ requires-dist = [
     { name = "notion-client", specifier = ">=3.1.0" },
     { name = "python-dotenv", specifier = ">=1.2.3" },
     { name = "requests", specifier = ">=2.34.2" },
+    { name = "starlette", specifier = ">=1.7.0" },
     { name = "streamlit", specifier = ">=1.64.0" },
+    { name = "uvicorn", specifier = ">=0.54.0" },
 ]
 
 [[package]]
