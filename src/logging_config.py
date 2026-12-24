@@ -77,10 +77,14 @@ class RedactionFilter(logging.Filter):
         if record.args:
             if isinstance(record.args, dict):
                 record.args = {
-                    key: redact(val) for key, val in record.args.items()
+                    key: redact(val) if isinstance(val, str) else val
+                    for key, val in record.args.items()
                 }
             else:
-                record.args = tuple(redact(arg) for arg in record.args)
+                record.args = tuple(
+                    redact(arg) if isinstance(arg, str) else arg
+                    for arg in record.args
+                )
         if record.exc_info:
             record.exc_text = redact(
                 logging.Formatter().formatException(record.exc_info)
