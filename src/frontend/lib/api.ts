@@ -459,3 +459,217 @@ export async function rejectDraft(
   }
   return response.json();
 }
+
+// Outreach Queue API (T10 / spec #26)
+
+export interface OutreachQueueItem {
+  prospect_id: string;
+  idea_id: string;
+  organization_id: string;
+  person_id: string | null;
+  state: string;
+  rationale: string | null;
+  idea_name: string;
+  idea_hypothesis: string;
+  organization_name: string;
+  organization_industry: string | null;
+  person_name: string | null;
+  person_title: string | null;
+  person_linkedin_url: string | null;
+  do_not_contact: boolean;
+  dnc_reason: string | null;
+  outreach_id: string | null;
+  note: string | null;
+  char_count: number | null;
+  language: string | null;
+  sent_at: string | null;
+  sent_by: string | null;
+  accepted_at: string | null;
+  accepted_by: string | null;
+  acceptance_method: string | null;
+  max_chars: number;
+  playbook_language: string;
+  guidelines: string;
+  tone: string;
+}
+
+export interface OutreachQueueResponse {
+  items: OutreachQueueItem[];
+  total: number;
+}
+
+export interface SaveNoteResponse {
+  prospect_id: string;
+  note: string;
+}
+
+export interface SendResponse {
+  prospect_id: string;
+  state: string;
+}
+
+export interface AcceptResponse {
+  prospect_id: string;
+  state: string;
+}
+
+export async function fetchOutreachQueue(): Promise<OutreachQueueResponse> {
+  const response = await fetch(`${API_BASE}/api/outreach-queue`);
+  if (!response.ok) {
+    throw new Error('Failed to fetch outreach queue');
+  }
+  return response.json();
+}
+
+export async function saveOutreachNote(
+  prospectId: string,
+  note: string,
+  language: string = 'en'
+): Promise<SaveNoteResponse> {
+  const response = await fetch(`${API_BASE}/api/outreach-queue/${prospectId}/note`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ note, language }),
+  });
+  if (!response.ok) {
+    const err = await response.json();
+    throw new Error(err.error || 'Failed to save note');
+  }
+  return response.json();
+}
+
+export async function sendOutreach(prospectId: string): Promise<SendResponse> {
+  const response = await fetch(`${API_BASE}/api/outreach-queue/${prospectId}/send`, {
+    method: 'POST',
+  });
+  if (!response.ok) {
+    const err = await response.json();
+    throw new Error(err.error || 'Failed to send invitation');
+  }
+  return response.json();
+}
+
+export async function acceptOutreach(
+  prospectId: string,
+  acceptanceMethod: string = 'manual'
+): Promise<AcceptResponse> {
+  const response = await fetch(`${API_BASE}/api/outreach-queue/${prospectId}/accept`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ acceptance_method: acceptanceMethod }),
+  });
+  if (!response.ok) {
+    const err = await response.json();
+    throw new Error(err.error || 'Failed to record acceptance');
+  }
+  return response.json();
+}
+
+// Validation Insights API (T11 / spec #26)
+
+export interface FunnelMetrics {
+  researched_prospects: number;
+  invitations_sent: number;
+  accepted_connections: number;
+  responses: number;
+  discovery_conversations: number;
+  commercial_signals: number;
+}
+
+export interface RateMetric {
+  numerator: number;
+  denominator: number;
+  value: number | null;
+}
+
+export interface EvidenceSummary {
+  by_class: Record<string, number>;
+  by_category: Record<string, number>;
+  quality: Record<string, number>;
+}
+
+export interface IdeaMetrics {
+  idea_id: string;
+  idea_name: string;
+  status: string;
+  hypothesis: string;
+  problem_hypothesis: string;
+  funnel: FunnelMetrics;
+  rates: Record<string, RateMetric>;
+  sample_size: number;
+  hypothesis_status: string;
+  hypothesis_support: { support: number; contradict: number; undetermined: number; total: number };
+  evidence: EvidenceSummary;
+}
+
+export interface MetricsResponse {
+  ideas: IdeaMetrics[];
+}
+
+export interface EvidenceRow {
+  id: string;
+  prospect_id: string;
+  class: string;
+  claim: string;
+  source: string;
+  confidence: string;
+  extraction_method: string;
+  supports_hypothesis: number | null;
+  category: string;
+  created_at: string;
+  idea_id: string;
+  idea_name: string;
+}
+
+export interface EvidenceListResponse {
+  evidence: EvidenceRow[];
+  total: number;
+}
+
+export interface HypothesisSummary {
+  idea_id: string;
+  idea_name: string;
+  support: number;
+  contradict: number;
+  undetermined: number;
+  total: number;
+}
+
+export interface HypothesesResponse {
+  hypotheses: HypothesisSummary[];
+}
+
+export async function fetchMetrics(): Promise<MetricsResponse> {
+  const response = await fetch(`${API_BASE}/api/metrics`);
+  if (!response.ok) {
+    throw new Error('Failed to fetch metrics');
+  }
+  return response.json();
+}
+
+export async function fetchEvidence(
+  filters: { idea_id?: string; class?: string; category?: string } = {}
+): Promise<EvidenceListResponse> {
+  const params = new URLSearchParams();
+  if (filters.idea_id) params.append('idea_id', filters.idea_id);
+  if (filters.class) params.append('class', filters.class);
+  if (filters.category) params.append('category', filters.category);
+
+  const url = params.toString()
+    ? `${API_BASE}/api/evidence?${params.toString()}`
+    : `${API_BASE}/api/evidence`;
+
+  const response = await fetch(url);
+  if (!response.ok) {
+    throw new Error('Failed to fetch evidence');
+  }
+  return response.json();
+}
+
+export async function fetchHypotheses(): Promise<HypothesesResponse> {
+  const response = await fetch(`${API_BASE}/api/hypotheses`);
+  if (!response.ok) {
+    throw new Error('Failed to fetch hypotheses');
+  }
+  return response.json();
+}
