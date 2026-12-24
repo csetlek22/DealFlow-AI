@@ -224,3 +224,13 @@ class IdeaReplyDrafts(BaseModel):
     """
 
     drafts: list[PersonReplyDraft] = Field(default_factory=list)
+
+
+class ConversationClassification(BaseModel):
+    """Structured output of the conversation-idea classification call (T2).
+
+    The LLM picks the best-matching idea from the active ideas presented in
+    the prompt, or returns ``idea_id = null`` when no idea fits.
+    """
+
+    idea_id: str | None = None

@@ -15,7 +15,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-from services import conversation_service, identity_service
+from services import classification_service, conversation_service, identity_service
 from storage.ids import new_ulid, now_iso
 
 
@@ -181,12 +181,38 @@ async def _handle_sync(conn, req: SyncRequest) -> SyncResponse:
             raise
 
     # Update sync state.
-    status = "active" if prospect is not None else "unclassified"
+    if prospect is not None:
+        status = "active"
+        classified_idea_id = prospect["idea_id"]
+    else:
+        status = "unclassified"
+        classified_idea_id = None
+        # No prospect matched; try LLM classification on the first 5 messages.
+        try:
+            msg_dicts = [
+                {
+                    "sender": m.sender,
+                    "text": m.text,
+                    "timestamp": m.timestamp,
+                    "is_outgoing": m.is_outgoing,
+                }
+                for m in req.messages
+            ]
+            classified_idea_id = classification_service.classify_conversation(
+                conn=conn,
+                messages=msg_dicts,
+            )
+            if classified_idea_id is not None:
+                status = "unclassified"  # still unclassified but with an idea_id
+        except classification_service.ClassificationError:
+            # Classification failure is non-fatal; conversation stays unclassified.
+            classified_idea_id = None
+
     _upsert_sync_state(
         conn,
         conversation_url=req.conversation_url,
         status=status,
-        idea_id=prospect["idea_id"] if prospect else None,
+        idea_id=classified_idea_id,
     )
     conn.commit()
 
