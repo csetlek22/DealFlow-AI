@@ -15,7 +15,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-from services import classification_service, conversation_service, identity_service
+from services import classification_service, conversation_service, identity_service, matching_service
 from storage.ids import new_ulid, now_iso
 
 
@@ -147,7 +147,28 @@ async def _handle_sync(conn, req: SyncRequest) -> SyncResponse:
     """Process a sync request: record messages, update state, return counts."""
     saved = 0
     duplicates = 0
+
+    # Resolve prospect by LinkedIn URL using the matching service.
+    # If no prospect exists, auto-create one using the default idea.
     prospect = _find_prospect_by_linkedin(conn, req.participant_linkedin_url)
+
+    if prospect is None:
+        # No existing prospect. Try to create one using the matching service.
+        default_idea_id = matching_service.get_default_idea(conn)
+        if default_idea_id is not None:
+            try:
+                match_result = matching_service.match_or_create_prospect(
+                    conn,
+                    linkedin_url=req.participant_linkedin_url,
+                    name=req.participant_name,
+                    idea_id=default_idea_id,
+                )
+                # Fetch the newly created prospect.
+                from storage.repositories import prospects as prospects_repo
+                prospect = prospects_repo.get_prospect(conn, match_result["prospect_id"])
+            except Exception:
+                # If matching fails, leave prospect as None (unclassified).
+                pass
 
     for msg in req.messages:
         source_event_key = _make_source_event_key(
@@ -255,5 +276,123 @@ def create_app(conn) -> FastAPI:
                 status_code=500,
                 content={"error": str(exc)},
             )
+
+    # -- conversation endpoints (T5 / spec #26) --
+
+    @app.get("/api/conversations")
+    async def list_conversations():
+        """Return conversations (post-acceptance contacts) with metadata."""
+        rows = conversation_service.list_conversations(conn)
+        conversations = []
+        for row in rows:
+            pid = row["prospect_id"]
+            # Get last message preview
+            last_event = conn.execute(
+                "SELECT content FROM conversation_events "
+                "WHERE prospect_id = ? ORDER BY seq DESC LIMIT 1",
+                (pid,),
+            ).fetchone()
+            # Get message count
+            count_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM conversation_events WHERE prospect_id = ?",
+                (pid,),
+            ).fetchone()
+            conversations.append({
+                "prospect_id": pid,
+                "person_name": row["person_name"],
+                "person_title": row["person_title"],
+                "idea_name": row["idea_name"],
+                "organization_name": row["organization_name"],
+                "state": row["state"],
+                "do_not_contact": bool(row["do_not_contact"]),
+                "last_message_preview": last_event["content"][:80] if last_event else None,
+                "message_count": count_row["cnt"],
+            })
+        return {"conversations": conversations, "total": len(conversations)}
+
+    @app.get("/api/conversations/{prospect_id}")
+    async def get_conversation(prospect_id: str):
+        """Return conversation detail with full message history."""
+        # Find the conversation row
+        row = conn.execute(
+            "SELECT "
+            "  p.id AS prospect_id, p.idea_id, p.organization_id, p.person_id, "
+            "  p.state, "
+            "  i.name AS idea_name, "
+            "  o.name AS organization_name, "
+            "  pe.name AS person_name, pe.title AS person_title, "
+            "  pe.do_not_contact AS do_not_contact, pe.dnc_reason AS dnc_reason, "
+            "  pe.linkedin_url AS person_linkedin_url "
+            "FROM prospects p "
+            "JOIN ideas i ON i.id = p.idea_id "
+            "JOIN organizations o ON o.id = p.organization_id "
+            "LEFT JOIN people pe ON pe.id = p.person_id "
+            "WHERE p.id = ?",
+            (prospect_id,),
+        ).fetchone()
+        if row is None:
+            from fastapi.responses import JSONResponse
+            return JSONResponse(status_code=404, content={"error": "not found"})
+
+        events = conversation_service.list_events(conn, prospect_id)
+        messages = [
+            {
+                "id": e["id"],
+                "direction": e["direction"],
+                "content": e["content"],
+                "authored_by": e["authored_by"],
+                "source": e["source"],
+                "created_at": e["created_at"],
+            }
+            for e in events
+        ]
+        return {
+            "prospect_id": row["prospect_id"],
+            "person_name": row["person_name"],
+            "person_title": row["person_title"],
+            "idea_name": row["idea_name"],
+            "organization_name": row["organization_name"],
+            "state": row["state"],
+            "do_not_contact": bool(row["do_not_contact"]),
+            "person_linkedin_url": row["person_linkedin_url"],
+            "messages": messages,
+        }
+
+    @app.get("/api/conversations/{prospect_id}/draft")
+    async def get_conversation_draft(prospect_id: str):
+        """Return the latest message draft for a conversation."""
+        # Verify prospect exists
+        row = conn.execute(
+            "SELECT id FROM prospects WHERE id = ?", (prospect_id,)
+        ).fetchone()
+        if row is None:
+            from fastapi.responses import JSONResponse
+            return JSONResponse(status_code=404, content={"error": "not found"})
+
+        from storage.repositories import message_drafts as drafts_repo
+        draft = drafts_repo.list_drafts(conn, prospect_id)
+        if not draft:
+            from fastapi.responses import JSONResponse
+            return JSONResponse(status_code=404, content={"error": "no draft"})
+
+        latest = draft[-1]  # list_drafts orders by created_at ASC
+        return {
+            "prospect_id": prospect_id,
+            "id": latest["id"],
+            "content": latest["content"],
+            "created_at": latest["created_at"],
+        }
+
+    @app.get("/api/sync/status")
+    async def sync_status():
+        """Return sync state summary for the UI."""
+        row = conn.execute(
+            "SELECT MAX(last_synced_at) AS last_synced_at, COUNT(*) AS cnt "
+            "FROM conversation_sync_state"
+        ).fetchone()
+        return {
+            "last_synced_at": row["last_synced_at"],
+            "conversation_count": row["cnt"],
+        }
 
     return app
