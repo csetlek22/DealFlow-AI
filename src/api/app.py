@@ -11,17 +11,22 @@ import hashlib
 import sqlite3
 from typing import Optional
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-from domain.connection_state import InvalidTransition
+from domain.connection_state import (
+    ACCEPTANCE_METHODS,
+    GateViolation,
+    InvalidTransition,
+)
 from services import (
     approval_service,
     classification_service,
     connection_service,
     conversation_service,
     daily_run_service,
+    evidence_service,
     idea_service,
     identity_service,
     matching_service,
@@ -900,5 +905,152 @@ def create_app(conn) -> FastAPI:
         except (ValueError, InvalidTransition) as exc:
             from fastapi.responses import JSONResponse
             return JSONResponse(status_code=400, content={"error": str(exc)})
+
+    # -- outreach queue endpoints (T10 / spec #26) --
+
+    @app.get("/api/outreach-queue")
+    async def list_outreach_queue():
+        """Return prospects in the outreach queue with context."""
+        items = outreach_service.list_queue(conn)
+        return {"items": [dict(i) for i in items], "total": len(items)}
+
+    @app.post("/api/outreach-queue/{prospect_id}/note")
+    async def save_outreach_note(prospect_id: str, req: SaveNoteRequest):
+        """Save a draft invitation note for a qualified prospect."""
+        from domain.invite_note import InviteNoteTooLong
+        try:
+            result = outreach_service.save_note(
+                conn, prospect_id=prospect_id, note=req.note, language=req.language
+            )
+            return {"prospect_id": prospect_id, "note": result["note"]}
+        except InviteNoteTooLong as exc:
+            from fastapi.responses import JSONResponse
+            return JSONResponse(status_code=400, content={"error": str(exc)})
+        except GateViolation as exc:
+            from fastapi.responses import JSONResponse
+            return JSONResponse(status_code=400, content={"error": str(exc)})
+        except ValueError as exc:
+            from fastapi.responses import JSONResponse
+            return JSONResponse(status_code=404, content={"error": str(exc)})
+
+    @app.post("/api/outreach-queue/{prospect_id}/send")
+    async def mark_outreach_sent(prospect_id: str):
+        """Record that the invitation was sent manually (gate I2)."""
+        try:
+            result = outreach_service.record_invitation_sent(
+                conn, prospect_id=prospect_id, sent_by="user"
+            )
+            return {"prospect_id": prospect_id, "state": result["state"]}
+        except ValueError as exc:
+            from fastapi.responses import JSONResponse
+            return JSONResponse(status_code=404, content={"error": str(exc)})
+        except GateViolation as exc:
+            from fastapi.responses import JSONResponse
+            return JSONResponse(status_code=400, content={"error": str(exc)})
+        except InvalidTransition as exc:
+            from fastapi.responses import JSONResponse
+            return JSONResponse(status_code=400, content={"error": str(exc)})
+
+    @app.post("/api/outreach-queue/{prospect_id}/accept")
+    async def record_outreach_acceptance(prospect_id: str, req: AcceptRequest):
+        """Record verified acceptance (gate I1)."""
+        method = (req.acceptance_method or "").strip()
+        if method not in ACCEPTANCE_METHODS:
+            from fastapi.responses import JSONResponse
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": f"acceptance_method must be one of {ACCEPTANCE_METHODS}; "
+                    f"got {method!r}."
+                },
+            )
+        try:
+            result = connection_service.record_acceptance(
+                conn,
+                prospect_id=prospect_id,
+                accepted_by="user",
+                acceptance_method=method,
+            )
+            return {"prospect_id": prospect_id, "state": result["state"]}
+        except ValueError as exc:
+            from fastapi.responses import JSONResponse
+            return JSONResponse(status_code=404, content={"error": str(exc)})
+        except GateViolation as exc:
+            from fastapi.responses import JSONResponse
+            return JSONResponse(status_code=400, content={"error": str(exc)})
+        except InvalidTransition as exc:
+            from fastapi.responses import JSONResponse
+            return JSONResponse(status_code=400, content={"error": str(exc)})
+
+    # -- validation insights endpoints (T11 / spec #26) --
+
+    @app.get("/api/metrics")
+    async def get_metrics():
+        """Return funnel metrics for all ideas."""
+        ideas_metrics = metrics_service.compute_all_ideas(conn)
+        return {"ideas": ideas_metrics}
+
+    @app.get("/api/evidence")
+    async def list_evidence(
+        idea_id: Optional[str] = None,
+        evidence_class: Optional[str] = Query(None, alias="class"),
+        category: Optional[str] = None,
+    ):
+        """Return evidence list with optional filters."""
+        sql = (
+            "SELECT e.id, e.prospect_id, e.class, e.claim, e.source, "
+            "  e.confidence, e.extraction_method, e.supports_hypothesis, "
+            "  e.category, e.created_at, "
+            "  p.idea_id, i.name AS idea_name "
+            "FROM evidence e "
+            "JOIN prospects p ON p.id = e.prospect_id "
+            "JOIN ideas i ON i.id = p.idea_id "
+        )
+        params = []
+        conditions = []
+        if idea_id:
+            conditions.append("p.idea_id = ?")
+            params.append(idea_id)
+        if evidence_class:
+            conditions.append("e.class = ?")
+            params.append(evidence_class)
+        if category:
+            conditions.append("e.category = ?")
+            params.append(category)
+        if conditions:
+            sql += " WHERE " + " AND ".join(conditions)
+        sql += " ORDER BY e.created_at DESC"
+
+        rows = conn.execute(sql, params).fetchall()
+        evidence = [dict(r) for r in rows]
+        return {"evidence": evidence, "total": len(evidence)}
+
+    @app.get("/api/hypotheses")
+    async def get_hypotheses():
+        """Return hypothesis support summary per idea."""
+        ideas = idea_service.list_ideas(conn)
+        hypotheses = []
+        for idea in ideas:
+            rows = conn.execute(
+                "SELECT e.supports_hypothesis "
+                "FROM evidence e "
+                "JOIN prospects p ON p.id = e.prospect_id "
+                "WHERE p.idea_id = ?",
+                (idea["id"],),
+            ).fetchall()
+            if not rows:
+                continue
+            support = sum(1 for r in rows if r["supports_hypothesis"] == 1)
+            contradict = sum(1 for r in rows if r["supports_hypothesis"] == 0)
+            undetermined = sum(1 for r in rows if r["supports_hypothesis"] is None)
+            hypotheses.append({
+                "idea_id": idea["id"],
+                "idea_name": idea["name"],
+                "support": support,
+                "contradict": contradict,
+                "undetermined": undetermined,
+                "total": len(rows),
+            })
+        return {"hypotheses": hypotheses}
 
     return app

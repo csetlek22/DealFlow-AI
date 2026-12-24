@@ -354,3 +354,108 @@ export async function updateExtensionConfig(selectors: Record<string, string>): 
   }
   return response.json();
 }
+
+// Daily Run API (T6 / spec #26)
+
+export type RunStatus = 'running' | 'completed' | 'stopped' | 'failed';
+
+export interface DailyRun {
+  id: string;
+  started_at: string;
+  ended_at: string | null;
+  status: RunStatus;
+  phase: string;
+  stop_reason: string | null;
+  read_count: number;
+  write_count: number;
+  unmatched_count: number;
+}
+
+export interface DailyRunsResponse {
+  runs: DailyRun[];
+  total: number;
+}
+
+export interface StagedDraft {
+  id: string;
+  run_id: string;
+  prospect_id: string;
+  idea_id: string;
+  content: string;
+  language: string;
+  draft_version: number;
+  status: string;
+  escalation_reason: string | null;
+  person_name: string | null;
+  idea_name: string;
+  prospect_state: string;
+  created_at: string;
+}
+
+export interface LatestDailyRunResponse {
+  run: DailyRun | null;
+  drafts: StagedDraft[];
+}
+
+export interface StartRunResponse {
+  run: DailyRun;
+}
+
+export interface DraftDecisionResponse {
+  id: string;
+  status: string;
+}
+
+export async function fetchDailyRuns(): Promise<DailyRunsResponse> {
+  const response = await fetch(`${API_BASE}/api/daily-runs`);
+  if (!response.ok) {
+    throw new Error('Failed to fetch daily runs');
+  }
+  return response.json();
+}
+
+export async function fetchLatestDailyRun(): Promise<LatestDailyRunResponse> {
+  const response = await fetch(`${API_BASE}/api/daily-runs/latest`);
+  if (!response.ok) {
+    throw new Error('Failed to fetch latest daily run');
+  }
+  return response.json();
+}
+
+export async function startDailyRun(): Promise<StartRunResponse> {
+  const response = await fetch(`${API_BASE}/api/daily-runs/start`, {
+    method: 'POST',
+  });
+  if (!response.ok) {
+    throw new Error('Failed to start daily run');
+  }
+  return response.json();
+}
+
+export async function approveDraft(
+  runId: string,
+  draftId: string
+): Promise<DraftDecisionResponse> {
+  const response = await fetch(`${API_BASE}/api/daily-runs/${runId}/approve/${draftId}`, {
+    method: 'POST',
+  });
+  if (!response.ok) {
+    const err = await response.json();
+    throw new Error(err.error || 'Failed to approve draft');
+  }
+  return response.json();
+}
+
+export async function rejectDraft(
+  runId: string,
+  draftId: string
+): Promise<DraftDecisionResponse> {
+  const response = await fetch(`${API_BASE}/api/daily-runs/${runId}/reject/${draftId}`, {
+    method: 'POST',
+  });
+  if (!response.ok) {
+    const err = await response.json();
+    throw new Error(err.error || 'Failed to reject draft');
+  }
+  return response.json();
+}
