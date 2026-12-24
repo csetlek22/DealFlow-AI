@@ -1,31 +1,14 @@
 """Hunter.io email enrichment provider."""
 
 import os
-from urllib.parse import urlsplit
 
 import requests
 
+from logging_config import get_logger, redact
+
 HUNTER_ENDPOINT = "https://api.hunter.io/v2/domain-search"
 
-
-def _extract_domain(value):
-    """Normalize a URL or bare domain into a lowercased hostname."""
-    value = (value or "").strip()
-    if not value:
-        return ""
-
-    if "://" not in value:
-        value = "https://" + value
-
-    try:
-        host = urlsplit(value).netloc.lower()
-    except Exception:
-        return ""
-
-    if host.startswith("www."):
-        host = host[4:]
-
-    return host
+logger = get_logger(__name__)
 
 
 def enrich_email(domain, api_key=None):
@@ -43,7 +26,14 @@ def enrich_email(domain, api_key=None):
         response.raise_for_status()
         data = response.json()
     except Exception as e:
-        print(f"Hunter enrichment failed for '{domain}': {e}")
+        logger.warning(
+            "Hunter enrichment failed",
+            extra={
+                "event": "hunter.enrichment_failed",
+                "domain": domain,
+                "error": redact(e),
+            },
+        )
         return None
 
     emails = (data.get("data") or {}).get("emails") or []

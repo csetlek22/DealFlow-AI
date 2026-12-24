@@ -1,0 +1,15 @@
+{
+  "conversation_list": "#conversations",
+  "conversation_item": "li.conversation",
+  "message_list": "#messages",
+  "message_item": "li.message",
+  "message_sender": "[data-sender]",
+  "message_text": ".message-text",
+  "message_timestamp": "[data-sent-at]",
+  "message_is_outgoing": "[data-direction='outbound']",
+  "participant_name": "[data-participant-name]",
+  "participant_linkedin_url": "[data-profile-url]",
+  "max_conversation_age_days": 365,
+  "filter_by_ideas": true,
+  "ideas_api_url": "http://localhost:8000/api/ideas"
+}

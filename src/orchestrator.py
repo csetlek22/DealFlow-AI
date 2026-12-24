@@ -1,15 +1,24 @@
 import json
 import os
-import re
 import sqlite3
 from pathlib import Path
 from typing import TypedDict
 
 from dotenv import load_dotenv
-from langchain_google_genai import ChatGoogleGenerativeAI
 from langgraph.graph import StateGraph, END
 from langgraph.checkpoint.sqlite import SqliteSaver
-from notion_client import Client
+
+from config import ConfigError, get_chat_model
+from logging_config import get_logger, redact
+
+from storage.db import connect
+from domain.dedup import extract_domain, normalize_name, email_domain
+from storage.ids import now_iso
+from storage.repositories.organizations import (
+    list_names_and_domains,
+    upsert_organization,
+)
+from storage.repositories.people import upsert_person
 
 from schemas import (
     CompanyCandidateList,
@@ -25,7 +34,7 @@ from research import (
     format_search_results,
     get_source_urls,
 )
-from hunter import enrich_email, _extract_domain
+from hunter import enrich_email
 from prompts import (
     DISCOVERY_PROMPT,
     QUALIFICATION_PROMPT,
@@ -42,27 +51,29 @@ DB_FILE = BASE_DIR / "state.db"
 
 load_dotenv(ENV_FILE)
 
-GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY")
+# Notion is optional (ADR-002). The one-time import reads these; the runtime
+# system of record is SQLite.
 NOTION_TOKEN = os.getenv("NOTION_TOKEN")
 NOTION_DATABASE_ID = os.getenv("NOTION_DATABASE_ID")
 
-if not GOOGLE_API_KEY:
-    raise ValueError("GOOGLE_API_KEY is missing.")
+logger = get_logger(__name__)
 
-if not NOTION_TOKEN:
-    raise ValueError("NOTION_TOKEN is missing.")
-
-if not NOTION_DATABASE_ID:
-    raise ValueError("NOTION_DATABASE_ID is missing.")
+# The model is constructed lazily so importing this module never requires
+# ``DEEPSEEK_API_KEY``. Call ``get_llm()`` from graph nodes instead.
+llm = None
 
 
-llm = ChatGoogleGenerativeAI(
-    model="gemini-3.1-flash-lite",
-    temperature=0,
-    google_api_key=GOOGLE_API_KEY,
-)
+def get_llm():
+    """Return the shared chat model, building it on first use.
 
-notion = Client(auth=NOTION_TOKEN)
+    Raises ``ConfigError`` when ``DEEPSEEK_API_KEY`` is missing, which callers
+    surface as an actionable configuration error rather than a traceback.
+    """
+    global llm
+    if llm is None:
+        llm = get_chat_model()
+    return llm
+
 
 # Companies with a fit_score at or above this value are considered qualified.
 QUALIFIED_SCORE = 6
@@ -143,93 +154,13 @@ def _clean_candidates(candidates, limit=25):
     return result[:limit]
 
 
-def _normalize_company_name(value):
-    """Normalize a name for exact duplicate matching.
-
-    Lowercasing and stripping punctuation collapse formatting differences
-    (case, commas, periods) so the same company written differently still
-    matches. Matching is intentionally exact rather than fuzzy to avoid false
-    positives against the CRM.
-    """
-    value = (value or "").strip().lower()
-    value = re.sub(r"[^\w\s]", " ", value, flags=re.UNICODE)
-    value = re.sub(r"\s+", " ", value)
-    return value.strip()
-
-
-def get_existing_crm_companies():
-    """Return (names, domains) already present in the Notion CRM database."""
-    if not NOTION_DATABASE_ID:
-        raise ValueError("NOTION_DATABASE_ID is missing.")
-
-    # notion-client 3.x removed ``databases.query``; CRM pages are read from
-    # the database's linked data source instead.
-    database = notion.databases.retrieve(database_id=NOTION_DATABASE_ID)
-    data_sources = database.get("data_sources") or []
-
-    if not data_sources:
-        raise ValueError("Notion database has no linked data source.")
-
-    names = set()
-    domains = set()
-    cursor = None
-
-    while True:
-        params = {
-            "data_source_id": data_sources[0]["id"],
-            "page_size": 100,
-        }
-
-        if cursor:
-            params["start_cursor"] = cursor
-
-        response = notion.data_sources.query(**params)
-
-        for page in response.get("results", []):
-            properties = page.get("properties") or {}
-
-            title_blocks = (properties.get("Company") or {}).get("title") or []
-
-            name = "".join(
-                block.get("plain_text", "")
-                for block in title_blocks
-            ).strip()
-
-            if name:
-                names.add(name)
-
-                # A name that is itself a URL/domain is also a domain hint.
-                name_domain = _extract_domain(name)
-
-                if (
-                    name_domain
-                    and "." in name_domain
-                    and " " not in name_domain
-                ):
-                    domains.add(name_domain)
-
-            # "Contact Email" is the only domain-bearing property the CRM stores.
-            email = (properties.get("Contact Email") or {}).get("email")
-
-            if email and "@" in email:
-                email_domain = email.rsplit("@", 1)[-1].lower().strip()
-
-                if (
-                    email_domain
-                    and "." in email_domain
-                    and " " not in email_domain
-                ):
-                    domains.add(email_domain)
-
-        if not response.get("has_more"):
-            break
-
-        cursor = response.get("next_cursor")
-
-        if not cursor:
-            break
-
-    return names, domains
+def get_existing_crm_companies(db_path=None):
+    """Return (names, domains) already present in the local SQLite CRM."""
+    conn = connect(db_path)
+    try:
+        return list_names_and_domains(conn)
+    finally:
+        conn.close()
 
 
 def _filter_existing(candidates, existing_names, existing_domains):
@@ -239,7 +170,7 @@ def _filter_existing(candidates, existing_names, existing_domains):
     match is a secondary check that catches renames and alternate spellings.
     """
     existing = {
-        _normalize_company_name(name)
+        normalize_name(name)
         for name in existing_names
     }
 
@@ -247,8 +178,8 @@ def _filter_existing(candidates, existing_names, existing_domains):
     excluded = []
 
     for candidate in candidates:
-        name_key = _normalize_company_name(candidate.company_name)
-        domain = _extract_domain(candidate.website) if candidate.website else ""
+        name_key = normalize_name(candidate.company_name)
+        domain = extract_domain(candidate.website) if candidate.website else ""
 
         if (
             (name_key and name_key in existing)
@@ -270,20 +201,20 @@ def generate_leads(target_profile):
     try:
         existing_names, existing_domains = get_existing_crm_companies()
     except Exception as e:
-        print(
-            f"Notion CRM lookup failed: {type(e).__name__}: {e} — "
+        logger.error(
+            f"CRM lookup failed: {type(e).__name__}: {e} — "
             "skipping batch (fail-safe)."
         )
         return []
 
     existing_set = {
-        _normalize_company_name(name)
+        normalize_name(name)
         for name in existing_names
     }
 
-    print(f"Existing CRM companies loaded: {len(existing_names)}")
+    logger.info(f"Existing CRM companies loaded: {len(existing_names)}")
 
-    print("Master Agent: Discovering candidate companies via Tavily...")
+    logger.info("Master Agent: Discovering candidate companies via Tavily...")
 
     results = search_target_companies(
         profile,
@@ -296,11 +227,11 @@ def generate_leads(target_profile):
     )
 
     if not context.strip():
-        print("Master Agent: no search results found.")
+        logger.warning("Master Agent: no search results found.")
         return []
 
     try:
-        discovered = llm.with_structured_output(
+        discovered = get_llm().with_structured_output(
             CompanyCandidateList
         ).invoke(
             DISCOVERY_PROMPT.format(
@@ -314,14 +245,16 @@ def generate_leads(target_profile):
             limit=25,
         )
 
+    except ConfigError:
+        raise
     except Exception as e:
-        print(f"Discovery error: {e}")
+        logger.error(f"Discovery error: {redact(e)}")
         return []
 
-    print(f"Discovery candidates: {len(candidates)}")
+    logger.info(f"Discovery candidates: {len(candidates)}")
 
     if not candidates:
-        print("Master Agent: no candidates discovered.")
+        logger.warning("Master Agent: no candidates discovered.")
         return []
 
     candidates, excluded = _filter_existing(
@@ -333,16 +266,18 @@ def generate_leads(target_profile):
     if excluded:
         preview = ", ".join(excluded[:5])
         suffix = "..." if len(excluded) > 5 else ""
-        print(f"Excluded as existing ({len(excluded)}): {preview}{suffix}")
+        logger.info(
+            f"Excluded as existing ({len(excluded)}): {preview}{suffix}"
+        )
 
     if not candidates:
-        print("Master Agent: all candidates already exist in CRM.")
+        logger.info("Master Agent: all candidates already exist in CRM.")
         return []
 
-    print(f"Candidates sent to Gemini: {len(candidates)}")
+    logger.info(f"Candidates sent for qualification: {len(candidates)}")
 
     try:
-        qualified = llm.with_structured_output(
+        qualified = get_llm().with_structured_output(
             CompanyCandidateList
         ).invoke(
             QUALIFICATION_PROMPT.format(
@@ -358,8 +293,10 @@ def generate_leads(target_profile):
             for candidate in qualified.candidates
         ]
 
+    except ConfigError:
+        raise
     except Exception as e:
-        print(f"Qualification error: {e}")
+        logger.error(f"Qualification error: {redact(e)}")
         companies = [
             candidate.company_name
             for candidate in candidates[:10]
@@ -371,10 +308,10 @@ def generate_leads(target_profile):
     companies = [
         company
         for company in companies
-        if _normalize_company_name(company) not in existing_set
+        if normalize_name(company) not in existing_set
     ]
 
-    print(f"Qualified companies: {len(companies)}")
+    logger.info(f"Qualified companies: {len(companies)}")
     return companies
 
 
@@ -397,7 +334,7 @@ def researcher_node(state):
         context = f"No reliable search results were found for {company}."
 
     try:
-        research = llm.with_structured_output(
+        research = get_llm().with_structured_output(
             CompanyResearch
         ).invoke(
             RESEARCHER_PROMPT.format(
@@ -409,8 +346,10 @@ def researcher_node(state):
 
         structured = research.model_dump()
 
+    except ConfigError:
+        raise
     except Exception as e:
-        print(f"Research error for {company}: {e}")
+        logger.error(f"Research error for {company}: {redact(e)}")
 
         structured = CompanyResearch(
             company_name=company,
@@ -431,7 +370,7 @@ def analyst_node(state):
     profile = state.get("target_profile") or DEFAULT_PROFILE
 
     try:
-        result = llm.with_structured_output(
+        result = get_llm().with_structured_output(
             LeadAnalysis
         ).invoke(
             ANALYST_PROMPT.format(
@@ -447,8 +386,10 @@ def analyst_node(state):
             )
         )
 
+    except ConfigError:
+        raise
     except Exception as e:
-        print(f"Analysis error for {company}: {e}")
+        logger.error(f"Analysis error for {company}: {redact(e)}")
 
         result = LeadAnalysis(
             company_name=company,
@@ -471,11 +412,11 @@ def analyst_node(state):
 def _hunter_enrich(state):
     """Derive a company domain and enrich with Hunter if configured."""
     research = state.get("company_research") or {}
-    domain = _extract_domain(research.get("website"))
+    domain = extract_domain(research.get("website"))
 
     if not domain:
         for url in state.get("source_urls") or []:
-            domain = _extract_domain(url)
+            domain = extract_domain(url)
             if domain:
                 break
 
@@ -504,7 +445,7 @@ def contact_researcher_node(state):
         context = "No reliable public contact information was found."
 
     try:
-        result = llm.with_structured_output(
+        result = get_llm().with_structured_output(
             ContactResearch
         ).invoke(
             CONTACT_RESEARCHER_PROMPT.format(
@@ -520,8 +461,10 @@ def contact_researcher_node(state):
             )
         )
 
+    except ConfigError:
+        raise
     except Exception as e:
-        print(f"Contact research error for {company}: {e}")
+        logger.error(f"Contact research error for {company}: {redact(e)}")
 
         result = ContactResearch(
             rationale="No verified contact was found.",
@@ -545,12 +488,12 @@ def contact_researcher_node(state):
         if hunter.get("title") and not contact.get("title"):
             contact["title"] = hunter["title"]
 
-        print(
+        logger.info(
             f"Hunter: enriched contact for {company} "
             f"({hunter.get('contact_email') or 'no email'})"
         )
     else:
-        print(f"Hunter: no enrichment available for {company}")
+        logger.info(f"Hunter: no enrichment available for {company}")
 
     return {
         "contact": contact
@@ -559,7 +502,10 @@ def contact_researcher_node(state):
 
 def copywriter_node(state):
     """Generate or revise the personalized outbound email."""
-    print(f"Copywriter Agent: Drafting email for {state.get('target_company', 'Unknown')}...")
+    logger.info(
+        f"Copywriter Agent: Drafting email for "
+        f"{state.get('target_company', 'Unknown')}..."
+    )
     
     existing_draft = state.get("draft_email") or {}
     feedback = state.get("human_feedback", "").strip()
@@ -573,7 +519,7 @@ def copywriter_node(state):
     feedback_text = feedback if feedback else "No feedback. Write the initial draft."
 
     try:
-        result = llm.with_structured_output(
+        result = get_llm().with_structured_output(
             EmailDraft
         ).invoke(
             COPYWRITER_PROMPT.format(
@@ -590,8 +536,10 @@ def copywriter_node(state):
             )
         )
 
+    except ConfigError:
+        raise
     except Exception as e:
-        print(f"Copywriter error: {e}")
+        logger.error(f"Copywriter error: {redact(e)}")
         analysis = state.get("analysis") or {}
         signal = analysis.get("signal", "a recent operational development")
 
@@ -612,77 +560,62 @@ def copywriter_node(state):
 
 
 
-def _rt(value, limit=1900):
-    """Return a Notion rich-text value, truncated to avoid the block-size cap."""
-    value = str(value or "")
-    return [{"text": {"content": value[:limit]}}]
+def crm_node(state, db_path=None):
+    """Persist an approved lead to the local SQLite CRM (organizations + people)."""
+    logger.info(
+        f"CRM Agent: Saving {state.get('target_company')} to database..."
+    )
 
-def _blocks(state, updated=False):
-    """Build the detailed CRM page body (Contact Info, Draft, Sources)."""
-    contact = state.get("contact") or {}
-    draft = state.get("draft_email") or {}
-    blocks = []
-
-    if any(contact.get(key) for key in ("contact_name", "title", "contact_email")):
-        blocks.append({"object": "block", "type": "heading_2", "heading_2": {"rich_text": _rt("Decision Maker")}})
-        text = "\n".join(f"{label}: {contact[key]}" for key, label in (("contact_name", "Name"), ("title", "Role"), ("contact_email", "Email")) if contact.get(key))
-        blocks.append({"object": "block", "type": "paragraph", "paragraph": {"rich_text": _rt(text)}})
-
-    if draft:
-        blocks.append({"object": "block", "type": "heading_2", "heading_2": {"rich_text": _rt("Updated Draft Email" if updated else "Draft Email")}})
-        blocks.append({"object": "block", "type": "paragraph", "paragraph": {"rich_text": _rt(f"Subject: {draft.get('subject', '')}")}})
-        body = draft.get("body", "")
-        for i in range(0, len(body), 1800):
-            blocks.append({"object": "block", "type": "paragraph", "paragraph": {"rich_text": _rt(body[i:i + 1800])}})
-
-    for url in (state.get("source_urls") or [])[:20]:
-        if not url: continue
-        blocks.append({"object": "block", "type": "bulleted_list_item", "bulleted_list_item": {"rich_text": [{"type": "text", "text": {"content": url, "link": {"url": url}}}]}})
-
-    return blocks
-
-def crm_node(state):
-    """Create or update the lead's Notion CRM record."""
-    print(f"CRM Agent: Saving {state.get('target_company')} to database...")
-    
     analysis = state.get("analysis") or {}
-    draft = state.get("draft_email") or {}
     company_name = analysis.get("company_name") or state.get("target_company") or "Unknown"
+    research = state.get("company_research") or {}
+    contact = state.get("contact") or {}
+    source_urls = state.get("source_urls") or []
 
-    # Map lead fields to the Notion database properties.
-    properties = {
-        "Company": {"title": _rt(company_name)},
-        "Fit Score": {"number": int(analysis.get("fit_score", 0))},
-        "Signal": {"rich_text": _rt(analysis.get("signal", ""))},
-        "Rationale": {"rich_text": _rt(analysis.get("rationale", ""))},
-        "Status": {"select": {"name": "Added to CRM"}} 
-    }
+    domain = extract_domain(research.get("website"))
+    if not domain and contact.get("contact_email"):
+        domain = email_domain(contact["contact_email"])
 
-    if draft:
-        preview_body = f"{draft.get('subject', '')}\n\n{draft.get('body', '')}"
-        properties["Draft Email"] = {"rich_text": _rt(preview_body)}
+    source_url = source_urls[0] if source_urls else None
+    retrieved_at = now_iso()
 
-    page_id = state.get("crm_page_id")
-
+    conn = connect(db_path)
     try:
-        if page_id:
-            notion.pages.update(page_id=page_id, properties=properties)
-            blocks = _blocks(state, updated=True)
-            if blocks:
-                notion.blocks.children.append(block_id=page_id, children=blocks)
-        else:
-            response = notion.pages.create(
-                parent={"database_id": NOTION_DATABASE_ID},
-                properties=properties,
-                children=_blocks(state)
-            )
-            page_id = response["id"]
+        org_id, _ = upsert_organization(
+            conn,
+            name=company_name,
+            domain=domain or None,
+            website=research.get("website"),
+            industry=research.get("industry"),
+            size_range=research.get("company_size"),
+            geography=research.get("geography"),
+            source_url=source_url,
+            retrieved_at=retrieved_at,
+        )
 
-        return {"crm_page_id": page_id, "final_status": "Saved to CRM"}
+        if contact.get("contact_name"):
+            upsert_person(
+                conn,
+                name=contact["contact_name"],
+                organization_id=org_id,
+                title=contact.get("title"),
+                email=contact.get("contact_email"),
+                email_source=contact.get("email_source"),
+                confidence=contact.get("confidence", "low"),
+                source_url=source_url,
+                retrieved_at=retrieved_at,
+            )
+
+        conn.commit()
+        return {"final_status": "Saved to CRM", "organization_id": org_id}
 
     except Exception as e:
-        print(f"CRM error: {e}")
+        conn.rollback()
+        logger.error(f"CRM error: {redact(e)}")
         return {"final_status": f"CRM save failed: {e}"}
+
+    finally:
+        conn.close()
 
 
 def route_after_analysis(state):
