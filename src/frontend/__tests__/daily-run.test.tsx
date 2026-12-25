@@ -56,6 +56,8 @@ describe('DailyRunPage', () => {
           status: 'proposed',
           escalation_reason: null,
           person_name: 'John Doe',
+          person_linkedin_url: null,
+          conversation_url: 'https://www.linkedin.com/messaging/thread/test',
           idea_name: 'Test Idea',
           prospect_state: 'MESSAGE_READY',
           created_at: '2024-01-01T00:00:00Z',
@@ -177,6 +179,7 @@ describe('DailyRunPage', () => {
 
     await waitFor(() => {
       expect(writeTextSpy).toHaveBeenCalledWith('Hello, thanks for reaching out!');
+      expect(extension.openConversationUrl).toHaveBeenCalledWith('https://www.linkedin.com/messaging/thread/test');
     });
   });
 

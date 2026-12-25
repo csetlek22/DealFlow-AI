@@ -116,11 +116,9 @@ def test_manifest_json_is_valid():
     assert any("linkedin.com" in p for p in host_permissions)
     assert any("localhost:8000" in p for p in host_permissions)
 
-    # Must declare content script for LinkedIn
-    assert "content_scripts" in manifest
-    content_scripts = manifest["content_scripts"]
-    assert len(content_scripts) > 0
-    assert "linkedin.com" in content_scripts[0]["matches"][0]
+    # The popup injects content.js on demand via chrome.scripting.
+    assert {"activeTab", "scripting", "storage"} <= set(manifest["permissions"])
+    assert (SRC / "extension" / "content.js").is_file()
 
     # Must declare background service worker
     assert "background" in manifest

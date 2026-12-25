@@ -76,7 +76,7 @@ export default function ProspectsPage() {
       .catch(() => setDetail(null));
   }, [selectedId]);
 
-  const handleFilterChange = (key: keyof ProspectsListParams, value: string | number | undefined) => {
+  const handleFilterChange = <K extends keyof ProspectsListParams>(key: K, value: ProspectsListParams[K]) => {
     setFilters((prev) => {
       const next = { ...prev };
       if (value === undefined || value === '') {

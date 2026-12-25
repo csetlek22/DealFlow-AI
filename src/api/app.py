@@ -8,6 +8,8 @@ errors are tracked in ``conversation_sync_state`` and ``failed_syncs``.
 """
 
 import hashlib
+import json
+import os
 import sqlite3
 from typing import Optional
 
@@ -16,6 +18,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+from config import ConfigError
+from domain.inbox_review import normalize as normalize_search
+from domain.dedup import normalize_linkedin_url, person_dedup_key
+from storage.repositories import audit as audit_repo
+from storage.repositories import ideas as ideas_repo
+from storage.repositories import reply_drafts as replies_repo
 from domain.connection_state import (
     ACCEPTANCE_METHODS,
     GateViolation,
@@ -27,6 +35,7 @@ from services import (
     connection_service,
     conversation_service,
     daily_run_service,
+    review_run,
     evidence_service,
     idea_service,
     identity_service,
@@ -35,12 +44,17 @@ from services import (
     outreach_service,
 )
 from storage.ids import new_ulid, now_iso
+from storage.repositories import conversation_events as events_repo
+from storage.repositories import linkedin_inbox
+from storage.repositories import people as people_repo
+from storage.repositories import prospects as prospects_repo
 
 
 # -- request/response models --
 
 
 class SyncMessage(BaseModel):
+    message_id: Optional[str] = None
     sender: str
     text: str
     timestamp: str
@@ -50,8 +64,14 @@ class SyncMessage(BaseModel):
 class SyncRequest(BaseModel):
     conversation_url: str
     participant_name: str
-    participant_linkedin_url: str
+    participant_linkedin_url: Optional[str] = None
     messages: list[SyncMessage]
+
+
+class InboxRequest(SyncRequest):
+    import_id: Optional[str] = None
+    is_group: bool = False
+    preview: Optional[str] = None
 
 
 class SyncResponse(BaseModel):
@@ -119,17 +139,8 @@ def _make_source_event_key(conversation_url: str, sender: str, timestamp: str) -
 
 def _find_prospect_by_linkedin(conn, linkedin_url: str) -> Optional[dict]:
     """Look up a prospect by the participant's LinkedIn URL."""
-    row = conn.execute(
-        "SELECT p.id FROM prospects p "
-        "JOIN people pe ON pe.id = p.person_id "
-        "WHERE pe.linkedin_url = ?",
-        (linkedin_url,),
-    ).fetchone()
-    if row is None:
-        return None
-    from storage.repositories import prospects as prospects_repo
-
-    return prospects_repo.get_prospect(conn, row["id"])
+    person = people_repo.find_by_linkedin_url(conn, linkedin_url)
+    return prospects_repo.find_by_person(conn, person["id"]) if person else None
 
 
 def _upsert_sync_state(
@@ -213,76 +224,132 @@ def _record_failed_sync(conn, conversation_url: str, error_reason: str):
 # -- endpoint handler --
 
 
-async def _handle_sync(conn, req: SyncRequest) -> SyncResponse:
+def _thread_url(conn, prospect_id):
+    row = conn.execute(
+        "SELECT conversation_url FROM conversation_sync_state WHERE prospect_id=? "
+        "ORDER BY last_synced_at DESC LIMIT 1", (prospect_id,),
+    ).fetchone()
+    return row[0] if row else None
+
+
+def _resolve_import(conn, req):
+    url = req.participant_linkedin_url
+    normalized = normalize_linkedin_url(url)
+    if not normalized or normalized.startswith("linkedin.com/in/acoaa"):
+        url = None
+    linked = _find_prospect_by_linkedin(conn, url) if url else None
+    previous = conn.execute(
+        "SELECT prospect_id FROM conversation_sync_state WHERE conversation_url=?",
+        (req.conversation_url,),
+    ).fetchone()
+    if previous and previous[0]:
+        prospect = prospects_repo.get_prospect(conn, previous[0])
+        person = people_repo.get_person(conn, prospect["person_id"])
+        old = person["linkedin_url_normalized"] or ""
+        if url and old != normalized:
+            if (old and not old.startswith("linkedin.com/in/acoaa")) or linked:
+                raise ValueError("Thread and profile identify different people")
+            key = person_dedup_key(person["name"], person["organization_id"], url)
+            conn.execute(
+                "UPDATE people SET linkedin_url=?, linkedin_url_normalized=?, dedup_key=?, updated_at=? WHERE id=?",
+                (url, normalized, key, now_iso(), person["id"]),
+            )
+        return prospect
+    if linked:
+        return linked
+
+    active = {idea["id"] for idea in ideas_repo.list_ideas(conn)}
+    if not active:
+        return None
+    idea_id = matching_service.get_default_idea(conn)
+    if idea_id not in active:
+        try:
+            idea_id = classification_service.classify_conversation(
+                conn=conn, messages=[m.model_dump() for m in req.messages[:5]]
+            )
+        except (classification_service.ClassificationError, ConfigError):
+            idea_id = None
+        if idea_id not in active:
+            # Never silently attach an unrelated contact to the first of many ideas.
+            if len(active) != 1:
+                return None
+            idea_id = next(iter(active))
+    if url:
+        match = matching_service.match_or_create_prospect(
+            conn, linkedin_url=url, name=req.participant_name, idea_id=idea_id
+        )
+        return prospects_repo.get_prospect(conn, match["prospect_id"])
+
+    # Separate thread identities even when two contacts have identical names.
+    thread_key = hashlib.sha256(req.conversation_url.encode()).hexdigest()
+    org = identity_service.add_organization(
+        conn, name="Unknown", source_key="linkedin-thread:" + thread_key, actor="extension"
+    )
+    person_id, _ = people_repo.upsert_person(
+        conn, name=req.participant_name, organization_id=org.id
+    )
+    pid = prospects_repo.insert_prospect(
+        conn, person_id=person_id, idea_id=idea_id, organization_id=org.id, state="DISCOVERED"
+    )
+    return prospects_repo.get_prospect(conn, pid)
+
+
+def _import_key(req, msg):
+    if msg.message_id:
+        return _make_source_event_key(req.conversation_url, msg.message_id, "event-id")
+    return _make_source_event_key(req.conversation_url, msg.sender, msg.timestamp)
+
+
+def _reconcile_import(conn, prospect, req):
+    # Re-key only exact, unambiguous prior imports when the extension first
+    # supplies event IDs. Rows marked repair: have an unverified direction.
+    for msg in req.messages:
+        if not msg.message_id:
+            continue
+        key = _import_key(req, msg)
+        if events_repo.find_by_source_key(conn, prospect["id"], "linkedin-export", key):
+            continue
+        old = _make_source_event_key(req.conversation_url, msg.sender, msg.timestamp)
+        matches = conn.execute(
+            "SELECT id FROM conversation_events WHERE prospect_id=? AND source='linkedin-export' "
+            "AND ((source_event_key=? AND content=?) OR (source_event_key LIKE 'repair:%' "
+            "AND content=replace(replace(?,char(10),''),char(13),'')))",
+            (prospect["id"], old, msg.text.strip(), msg.text.strip()),
+        ).fetchall()
+        if len(matches) == 1:
+            direction = "outbound" if msg.is_outgoing else "inbound"
+            conn.execute("UPDATE conversation_events SET source_event_key=?, direction=?, content=? WHERE id=?",
+                         (key, direction, msg.text.strip(), matches[0][0]))
+            audit_repo.write_audit(conn, entity_type="prospect", entity_id=prospect["id"],
+                                   action="import_reconciled", actor="extension",
+                                   metadata={"event_id": matches[0][0], "direction": direction})
+
+
+async def _handle_sync(conn, req: SyncRequest, recent=None) -> SyncResponse:
     """Process a sync request: record messages, update state, return counts."""
     saved = 0
     duplicates = 0
 
-    # Resolve prospect by LinkedIn URL using the matching service.
-    # If no prospect exists, auto-create one using the default idea.
-    prospect = _find_prospect_by_linkedin(conn, req.participant_linkedin_url)
-
-    if prospect is None:
-        # No existing prospect. Try to create one using the matching service.
-        default_idea_id = matching_service.get_default_idea(conn)
-        if default_idea_id is not None:
-            try:
-                match_result = matching_service.match_or_create_prospect(
-                    conn,
-                    linkedin_url=req.participant_linkedin_url,
-                    name=req.participant_name,
-                    idea_id=default_idea_id,
-                )
-                # Fetch the newly created prospect.
-                from storage.repositories import prospects as prospects_repo
-                prospect = prospects_repo.get_prospect(conn, match_result["prospect_id"])
-            except Exception:
-                # If matching fails, leave prospect as None (unclassified).
-                pass
-
-    # If still no prospect, try LLM classification to find an idea, then create prospect.
-    if prospect is None:
-        try:
-            msg_dicts = [
-                {
-                    "sender": m.sender,
-                    "text": m.text,
-                    "timestamp": m.timestamp,
-                    "is_outgoing": m.is_outgoing,
-                }
-                for m in req.messages[:5]  # classify on first 5 messages
-            ]
-            classified_idea_id = classification_service.classify_conversation(
-                conn=conn,
-                messages=msg_dicts,
-            )
-            if classified_idea_id is not None:
-                # Classification found an idea; try to create a prospect.
-                try:
-                    match_result = matching_service.match_or_create_prospect(
-                        conn,
-                        linkedin_url=req.participant_linkedin_url,
-                        name=req.participant_name,
-                        idea_id=classified_idea_id,
-                    )
-                    from storage.repositories import prospects as prospects_repo
-                    prospect = prospects_repo.get_prospect(conn, match_result["prospect_id"])
-                except Exception:
-                    # If creation fails, conversation stays unclassified.
-                    pass
-        except classification_service.ClassificationError:
-            # Classification failure is non-fatal.
-            pass
+    prospect = _resolve_import(conn, req)
+    if prospect is not None:
+        _reconcile_import(conn, prospect, req)
 
     for msg in req.messages:
-        source_event_key = _make_source_event_key(
-            req.conversation_url, msg.sender, msg.timestamp
-        )
+        source_event_key = _import_key(req, msg)
         direction = "outbound" if msg.is_outgoing else "inbound"
 
         if prospect is None:
             # No matching prospect; skip but don't error.
             continue
+
+        # Keep the original key for existing imports. LinkedIn can display
+        # the same minute for several different messages from one sender.
+        existing = events_repo.find_by_source_key(
+            conn, prospect["id"], "linkedin-export", source_event_key
+        )
+        if not msg.message_id and existing and (existing["content"] != msg.text.strip() or existing["direction"] != direction):
+            raw = f"{source_event_key}|{direction}|{msg.text.strip()}"
+            source_event_key = hashlib.sha256(raw.encode()).hexdigest()[:32]
 
         try:
             result = conversation_service.record_message(
@@ -296,6 +363,10 @@ async def _handle_sync(conn, req: SyncRequest) -> SyncResponse:
                 actor="extension",
             )
             if result["created"]:
+                if recent is not None:
+                    recent.setdefault(prospect["id"], set()).add(result["event_id"])
+                if getattr(req, "import_id", None):
+                    linkedin_inbox.record_import(conn, req.import_id, prospect["id"], [result["event_id"]])
                 saved += 1
             else:
                 duplicates += 1
@@ -334,14 +405,28 @@ async def _handle_sync(conn, req: SyncRequest) -> SyncResponse:
 # -- app factory --
 
 
-def create_app(conn) -> FastAPI:
+def create_app(conn, *, lifespan=None) -> FastAPI:
     """Build the FastAPI app wired to the given database connection."""
-    app = FastAPI(title="DealFlow Chrome Extension Sync API")
+    app = FastAPI(title="DealFlow Chrome Extension Sync API", lifespan=lifespan)
 
-    # CORS: allow only chrome-extension:// origins.
+    # Only IDs inserted during this API session belong in the New view.
+    recent = {}
+    def visible_ids(new_only, import_id):
+        if not import_id:
+            return recent if new_only else None
+        scope = {}
+        for key, mid in conn.execute(
+            "SELECT thread_id, message_id FROM linkedin_import_messages WHERE import_id=? ORDER BY rowid",
+            (import_id,),
+        ):
+            scope.setdefault(key, set()).add(mid)
+        return scope
+
+    # Local frontend, extension and injected LinkedIn page.
     app.add_middleware(
         CORSMiddleware,
-        allow_origin_regex=r"^chrome-extension://.*",
+        allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
+        allow_origin_regex=r"^(chrome-extension://.*|https://(www\.)?linkedin\.com)$",
         allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -350,7 +435,10 @@ def create_app(conn) -> FastAPI:
     @app.post("/api/sync", response_model=SyncResponse)
     async def sync_endpoint(req: SyncRequest, request: Request):
         try:
-            return await _handle_sync(conn, req)
+            result = await _handle_sync(conn, req, recent)
+            if result.saved and hasattr(app.state, "imported"):
+                app.state.imported.set()
+            return result
         except Exception as exc:
             # The connection may be in a bad state after an error; reset it.
             try:
@@ -363,18 +451,103 @@ def create_app(conn) -> FastAPI:
                 content={"error": str(exc)},
             )
 
+    @app.post("/api/inbox/process", status_code=202)
+    async def process_inbox(payload: dict):
+        if not hasattr(app.state, "imported"):
+            return JSONResponse(status_code=503, content={"error":"Review worker unavailable"})
+        app.state.imported.set()
+        return {"queued": True}
+
+    @app.post("/api/inbox")
+    async def import_thread(req: InboxRequest, single: bool = False, import_id: str = ""):
+        if import_id and req.import_id and import_id != req.import_id:
+            return JSONResponse(status_code=400, content={"error": "Import ID mismatch"})
+        import_id = import_id or req.import_id
+        req.import_id = import_id
+        inserted = {}
+        result = await save_thread(req, inserted)
+        if isinstance(result, JSONResponse):
+            return result
+        for key, ids in inserted.items():
+            recent.setdefault(key, set()).update(ids)
+        if single and hasattr(app.state, "imported"):
+            app.state.imported.set()
+        if import_id:
+            payload = result if isinstance(result, dict) else result.model_dump()
+            return {**payload, "import_id": import_id}
+        return result
+
+    async def save_thread(req: InboxRequest, inserted):
+        """Match only known profiles or threads. Keep all other imports local."""
+        import re
+        if not re.fullmatch(r"https://www\.linkedin\.com/messaging/thread/[^/?#]+/?", req.conversation_url):
+            return JSONResponse(status_code=400, content={"error": "Invalid thread URL"})
+        known = conn.execute(
+            "SELECT conversation_url FROM conversation_sync_state WHERE prospect_id IS NOT NULL "
+            "AND rtrim(conversation_url,'/')=?", (req.conversation_url.rstrip("/"),),
+        ).fetchone()
+        if req.is_group:
+            return linkedin_inbox.store(conn, req, inserted)
+        if known:
+            req.conversation_url = known[0]
+        else:
+            url = req.participant_linkedin_url
+            normalized = normalize_linkedin_url(url)
+            prospect = (_find_prospect_by_linkedin(conn, url)
+                        if normalized and normalized.startswith("linkedin.com/in/")
+                        and not normalized.startswith("linkedin.com/in/acoaa") else None)
+            # Never hide older inbox history behind a partial CRM import.
+            prior = conn.execute("SELECT messages_json,idea_id FROM linkedin_inbox WHERE conversation_url=?",
+                                 (req.conversation_url.rstrip("/"),)).fetchone()
+            if not prospect or not req.messages or (prior and (
+                prior["idea_id"] not in (None, prospect["idea_id"]) or
+                not {m["id"] for m in json.loads(prior[0])}.issubset({m.message_id for m in req.messages})
+            )):
+                return linkedin_inbox.store(conn, req, inserted)
+            req.conversation_url = req.conversation_url.rstrip("/")
+        try:
+            return await _handle_sync(conn, req, inserted)
+        except Exception:
+            conn.rollback()
+            raise
+
+    @app.post("/api/debug")
+    async def debug_endpoint(request: Request):
+        """Accept debug/diagnostic data from the extension and save to file."""
+        import json
+        import os
+        try:
+            data = await request.json()
+            debug_dir = os.path.join(os.path.dirname(__file__), "..", "..", ".scratch")
+            os.makedirs(debug_dir, exist_ok=True)
+            debug_path = os.path.join(debug_dir, "extension-debug.json")
+            with open(debug_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False, default=str)
+            # Also log to a simple text file for easy reading
+            log_path = os.path.join(debug_dir, "extension-debug.log")
+            with open(log_path, "a", encoding="utf-8") as f:
+                f.write(f"[{data.get('timestamp') or data.get('time') or 'now'}] {json.dumps(data, ensure_ascii=False, default=str)[:2000]}\n")
+            return {"ok": True, "path": debug_path}
+        except Exception as exc:
+            return JSONResponse(status_code=500, content={"error": str(exc)})
+
     # -- conversation endpoints (T5 / spec #26) --
 
     @app.get("/api/conversations")
-    async def list_conversations():
+    async def list_conversations(new_only: bool = False, import_id: str = ""):
         """Return conversations (post-acceptance contacts) with metadata."""
-        rows = conversation_service.list_conversations(conn)
+        scope = visible_ids(new_only, import_id)
+        if scope is not None and not scope:
+            return {"conversations": [], "total": 0, **({"import_id": import_id} if import_id else {})}
+        rows = events_repo.list_conversations(conn, include_imports=True)
         conversations = []
         for row in rows:
             pid = row["prospect_id"]
+            if scope is not None and pid not in scope:
+                continue
             # Get last message preview
             last_event = conn.execute(
-                "SELECT content FROM conversation_events "
+                "SELECT content, direction FROM conversation_events "
                 "WHERE prospect_id = ? ORDER BY seq DESC LIMIT 1",
                 (pid,),
             ).fetchone()
@@ -383,6 +556,12 @@ def create_app(conn) -> FastAPI:
                 "SELECT COUNT(*) AS cnt FROM conversation_events WHERE prospect_id = ?",
                 (pid,),
             ).fetchone()
+            if scope is not None:
+                events = [e for e in conversation_service.list_events(conn, pid) if e["id"] in scope[pid]]
+                if not events:
+                    continue
+                last_event = events[-1]
+                count_row = {"cnt": len(events)}
             conversations.append({
                 "prospect_id": pid,
                 "person_name": row["person_name"],
@@ -393,12 +572,41 @@ def create_app(conn) -> FastAPI:
                 "do_not_contact": bool(row["do_not_contact"]),
                 "last_message_preview": last_event["content"][:80] if last_event else None,
                 "message_count": count_row["cnt"],
+                "last_direction": last_event["direction"] if last_event else "unknown",
             })
-        return {"conversations": conversations, "total": len(conversations)}
+        conversations.extend(linkedin_inbox.list_threads(conn, scope))
+        if scope is not None:
+            order = {key:i for i, key in enumerate(scope)}
+            conversations.sort(key=lambda c: order[c["prospect_id"]])
+        return {"conversations": conversations, "total": len(conversations),
+                **({"import_id": import_id} if import_id else {})}
+
+    @app.post("/api/conversations/search")
+    async def search_messages(req: dict):
+        # Use a request body so private queries do not appear in URL logs.
+        needle = normalize_search(str(req.get("text", "")).strip())
+        if not needle:
+            return {"ids": []}
+        rows = conn.execute("""
+            SELECT b.id, json_extract(m.value,'$.id'), json_extract(m.value,'$.content')
+            FROM linkedin_inbox b, json_each(b.messages_json) m
+            UNION ALL SELECT prospect_id, id, content FROM conversation_events
+        """)
+        scope = visible_ids(False, req.get("import_id"))
+        return {"ids": sorted({pid for pid, mid, body in rows
+                               if (scope is None or mid in scope.get(pid, ()))
+                               and needle in normalize_search(body)})}
 
     @app.get("/api/conversations/{prospect_id}")
-    async def get_conversation(prospect_id: str):
-        """Return conversation detail with full message history."""
+    async def get_conversation(prospect_id: str, new_only: bool = False, import_id: str = ""):
+        """Return only the selected scan when requested."""
+        scope = visible_ids(new_only, import_id)
+        if scope is not None and prospect_id not in scope:
+            return JSONResponse(status_code=404, content={"error": "not in this import"})
+        if prospect_id.startswith("inbox-"):
+            return linkedin_inbox.detail(conn, prospect_id, scope) or JSONResponse(
+                status_code=404, content={"error": "not found"}
+            )
         # Find the conversation row
         row = conn.execute(
             "SELECT "
@@ -420,6 +628,8 @@ def create_app(conn) -> FastAPI:
             return JSONResponse(status_code=404, content={"error": "not found"})
 
         events = conversation_service.list_events(conn, prospect_id)
+        if scope is not None:
+            events = [e for e in events if e["id"] in scope[prospect_id]]
         messages = [
             {
                 "id": e["id"],
@@ -440,8 +650,10 @@ def create_app(conn) -> FastAPI:
             "organization_name": row["organization_name"],
             "state": row["state"],
             "do_not_contact": bool(row["do_not_contact"]),
-            "person_linkedin_url": row["person_linkedin_url"],
+            "person_linkedin_url": None if "/in/acoaa" in (row["person_linkedin_url"] or "").lower()
+            else row["person_linkedin_url"],
             "messages": messages,
+            "conversation_url": _thread_url(conn, prospect_id),
         }
 
     @app.get("/api/conversations/{prospect_id}/draft")
@@ -454,6 +666,9 @@ def create_app(conn) -> FastAPI:
         if row is None:
             return JSONResponse(status_code=404, content={"error": "not found"})
 
+        staged = replies_repo.latest(conn, prospect_id)
+        if staged and staged["status"] in ("proposed", "approved"):
+            return dict(staged)
         from storage.repositories import message_drafts as drafts_repo
         draft = drafts_repo.list_drafts(conn, prospect_id)
         if not draft:
@@ -467,12 +682,44 @@ def create_app(conn) -> FastAPI:
             "created_at": latest["created_at"],
         }
 
+    @app.post("/api/conversations/{prospect_id}/suggest-idea")
+    async def suggest_idea(prospect_id: str):
+        if prospect_id.startswith("inbox-"):
+            inbox = linkedin_inbox.detail(conn, prospect_id)
+            events = inbox["messages"][:5] if inbox else []
+        else:
+            events = events_repo.list_events(conn, prospect_id)[:5]
+        if not events:
+            return JSONResponse(status_code=404, content={"error": "No messages"})
+        messages = [
+            {"text": event["content"], "sender": event["direction"],
+             "is_outgoing": event["direction"] == "outbound"}
+            for event in events
+        ]
+        try:
+            match = classification_service.classify_conversation(conn=conn, messages=messages)
+        except (classification_service.ClassificationError, ConfigError):
+            return JSONResponse(status_code=503, content={"error": "Classification unavailable"})
+        active = {idea["id"] for idea in ideas_repo.list_ideas(conn)}
+        return {"idea_id": match if match in active else None}
+
     @app.put("/api/conversations/{prospect_id}/reclassify")
     async def reclassify_conversation(prospect_id: str, req: dict):
         """Reclassify a conversation to a different Idea."""
         idea_id = req.get("idea_id")
         if not idea_id:
             return JSONResponse(status_code=400, content={"error": "idea_id is required"})
+
+        if prospect_id.startswith("inbox-"):
+            current = linkedin_inbox.detail(conn, prospect_id)
+            if not current or idea_id not in {i["id"] for i in ideas_repo.list_ideas(conn)}:
+                return JSONResponse(status_code=404, content={"error": "Thread or active idea not found"})
+            with conn:
+                conn.execute("UPDATE linkedin_inbox SET idea_id=? WHERE id=?", (idea_id, prospect_id))
+                audit_repo.write_audit(conn, entity_type="linkedin_inbox", entity_id=prospect_id,
+                                       actor="user", action="inbox_idea_assigned",
+                                       metadata={"old": current["idea_id"], "new": idea_id})
+            return {"prospect_id": prospect_id, "old_idea_id": current["idea_id"], "new_idea_id": idea_id}
 
         try:
             result = identity_service.reclassify_conversation(
@@ -489,12 +736,36 @@ def create_app(conn) -> FastAPI:
     async def sync_status():
         """Return sync state summary for the UI."""
         row = conn.execute(
-            "SELECT MAX(last_synced_at) AS last_synced_at, COUNT(*) AS cnt "
-            "FROM conversation_sync_state"
+            "SELECT MAX(ts) AS last_synced_at, COUNT(DISTINCT url) AS cnt FROM ("
+            "SELECT last_synced_at AS ts, rtrim(conversation_url,'/') AS url FROM conversation_sync_state "
+            "UNION ALL SELECT updated_at, conversation_url FROM linkedin_inbox)"
         ).fetchone()
+        database = conn.execute("PRAGMA database_list").fetchone()[2]
+        messages = conn.execute("""
+            SELECT (SELECT COUNT(*) FROM conversation_events WHERE source='linkedin-export') +
+                COALESCE(SUM(json_array_length(b.messages_json)), 0)
+            FROM linkedin_inbox b WHERE NOT EXISTS (
+                SELECT 1 FROM conversation_sync_state s WHERE s.prospect_id IS NOT NULL
+                AND rtrim(s.conversation_url,'/')=b.conversation_url
+            )
+        """).fetchone()[0]
+        latest = conn.execute("""
+            SELECT import_id, COUNT(*) AS saved FROM linkedin_import_messages
+            WHERE import_id=(SELECT import_id FROM linkedin_import_messages ORDER BY rowid DESC LIMIT 1)
+            GROUP BY import_id
+        """).fetchone()
         return {
+            "last_scan": dict(latest) if latest else None,
+            "fresh_inbox": database.endswith("dealflow-inbox.db"),
+            "message_count": messages,
             "last_synced_at": row["last_synced_at"],
             "conversation_count": row["cnt"],
+            "automation_ready": hasattr(app.state, "imported"),
+            "scoped_imports": True,
+            "launch_id": os.path.basename(os.getenv("DEALFLOW_LAUNCH_FILE", "")),
+            "processing": getattr(app.state, "processing", False),
+            "last_review": getattr(app.state, "last_review", None),
+            "model_enabled": review_run.model_enabled(),
         }
 
     # -- failed syncs endpoints (T7 / spec #26) --
@@ -727,6 +998,7 @@ def create_app(conn) -> FastAPI:
             "rationale": row["rationale"],
             "review_reason": row["review_reason"],
             "messages": messages,
+            "conversation_url": _thread_url(conn, prospect_id),
         }
 
     # -- settings endpoints (T12 / spec #26) --
@@ -841,57 +1113,32 @@ def create_app(conn) -> FastAPI:
 
         latest_run = runs[0]
 
-        # Get pending drafts for the latest run. list_pending returns
-        # rows without a 'status' key (status is always 'proposed').
-        pending = approval_service.list_pending(conn)
-        drafts = [
-            {
-                "id": d["id"],
-                "run_id": d["run_id"],
-                "prospect_id": d["prospect_id"],
-                "idea_id": d["idea_id"],
-                "content": d["content"],
-                "language": d["language"],
-                "draft_version": d["draft_version"],
-                "status": "proposed",
-                "escalation_reason": d["escalation_reason"],
-                "person_name": d["person_name"],
-                "person_linkedin_url": d.get("person_linkedin_url"),
-                "idea_name": d["idea_name"],
-                "prospect_state": d["prospect_state"],
-                "created_at": d["created_at"],
-            }
-            for d in pending
-            if d["run_id"] == latest_run["id"]
-        ]
+        def queue(items, status):
+            return [
+                {**d, "status": status, "conversation_url": _thread_url(conn, d["prospect_id"])}
+                for d in items
+            ]
 
-        return {"run": dict(latest_run), "drafts": drafts}
+        return {
+            "run": dict(latest_run),
+            "drafts": queue(approval_service.list_pending(conn), "proposed"),
+            "approved": queue(approval_service.list_approved(conn), "approved"),
+            "escalated": queue(replies_repo.list_queue(conn, status="escalated"), "escalated"),
+        }
 
     @app.post("/api/daily-runs/start")
     async def start_daily_run():
-        """Trigger a new daily run using the fake LinkedIn client."""
-        from linkedin.fake import FakeLinkedInClient
-
         try:
-            run = daily_run_service.run_daily(conn, client=FakeLinkedInClient())
-            return {
-                "run": {
-                    "id": run["id"],
-                    "status": run["status"],
-                    "phase": run["phase"],
-                    "stop_reason": run.get("stop_reason"),
-                    "read_count": run["read_count"],
-                    "write_count": run["write_count"],
-                    "unmatched_count": run.get("unmatched_count", 0),
-                    "started_at": run["started_at"],
-                    "ended_at": run.get("ended_at"),
-                },
-            }
-        except Exception as exc:
-            return JSONResponse(
-                status_code=500,
-                content={"error": str(exc)},
-            )
+            return {"run": review_run.prepare(conn)}
+        except review_run.Busy as exc:
+            return JSONResponse(status_code=409, content={"error": str(exc)})
+
+    @app.post("/api/daily-runs/approve-selected")
+    async def approve_selected(draft_ids: list[str]):
+        pending = {d["id"] for d in approval_service.list_pending(conn)}
+        if not draft_ids or not set(draft_ids) <= pending:
+            return JSONResponse(status_code=409, content={"error": "Refresh the review queue"})
+        return approval_service.bulk_approve(conn, list(dict.fromkeys(draft_ids)))
 
     @app.post("/api/daily-runs/{run_id}/approve/{draft_id}")
     async def approve_draft(run_id: str, draft_id: str):
@@ -903,7 +1150,7 @@ def create_app(conn) -> FastAPI:
 
         from storage.repositories import reply_drafts as drafts_repo
         draft = drafts_repo.get_draft(conn, draft_id)
-        if draft is None:
+        if draft is None or draft["run_id"] != run_id:
             return JSONResponse(status_code=404, content={"error": "draft not found"})
 
         try:
@@ -922,7 +1169,7 @@ def create_app(conn) -> FastAPI:
 
         from storage.repositories import reply_drafts as drafts_repo
         draft = drafts_repo.get_draft(conn, draft_id)
-        if draft is None:
+        if draft is None or draft["run_id"] != run_id:
             return JSONResponse(status_code=404, content={"error": "draft not found"})
 
         try:
@@ -1069,3 +1316,10 @@ def create_app(conn) -> FastAPI:
         return {"hypotheses": hypotheses}
 
     return app
+
+
+def create_app_with_db() -> FastAPI:
+    """Parameterless factory for uvicorn --factory mode."""
+    from storage.db import connect
+    conn = connect()
+    return create_app(conn, lifespan=review_run.lifespan)

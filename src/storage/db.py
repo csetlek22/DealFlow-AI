@@ -1,5 +1,6 @@
 """Connection management for the local SQLite system of record (``dealflow.db``)."""
 
+import os
 import sqlite3
 from pathlib import Path
 
@@ -11,7 +12,9 @@ _MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
 
 def open_connection(db_path=None):
     """Open a connection with ``PRAGMA foreign_keys = ON`` (+ WAL)."""
-    path = str(db_path or _DEFAULT_DB_PATH)
+    path = db_path or _DEFAULT_DB_PATH
+    if db_path is None and os.getenv("DEALFLOW_FRESH_INBOX") == "1":
+        path = _DEFAULT_DB_PATH.with_name("dealflow-inbox.db")
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")

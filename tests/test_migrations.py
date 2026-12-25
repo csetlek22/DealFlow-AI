@@ -49,6 +49,8 @@ APP_TABLES = {
     "conversation_sync_state",
     "failed_syncs",
     "extension_config",
+    "linkedin_inbox",
+    "linkedin_import_messages",
 }
 
 
@@ -63,7 +65,7 @@ def test_apply_migrations_creates_schema_and_tables(tmp_path):
     conn = open_connection(tmp_path / "dealflow.db")
     try:
         applied = apply_migrations(conn, REAL_MIGRATIONS)
-        assert applied == list(range(1, 15)), applied
+        assert applied == list(range(1, 18)), applied
         assert _table_names(conn) == APP_TABLES | {"schema_migrations"}
         versions = [
             row["version"]
@@ -71,7 +73,7 @@ def test_apply_migrations_creates_schema_and_tables(tmp_path):
                 "SELECT version FROM schema_migrations ORDER BY version"
             )
         ]
-        assert versions == list(range(1, 15))
+        assert versions == list(range(1, 18))
     finally:
         conn.close()
 
@@ -282,12 +284,12 @@ def test_migration_0006_preserves_existing_evidence_as_null(tmp_path):
 def test_apply_migrations_is_idempotent(tmp_path):
     conn = open_connection(tmp_path / "dealflow.db")
     try:
-        assert apply_migrations(conn, REAL_MIGRATIONS) == list(range(1, 15))
+        assert apply_migrations(conn, REAL_MIGRATIONS) == list(range(1, 18))
         assert apply_migrations(conn, REAL_MIGRATIONS) == []
         count = conn.execute(
             "SELECT COUNT(*) FROM schema_migrations"
         ).fetchone()[0]
-        assert count == 14
+        assert count == 17
     finally:
         conn.close()
 
@@ -439,7 +441,7 @@ def test_backup_created_when_backup_dir_provided(tmp_path):
     try:
         apply_migrations(conn, REAL_MIGRATIONS, backup_dir=backup_dir)
         backups = list(backup_dir.glob("*.db"))
-        assert len(backups) == 14, backups
+        assert len(backups) == 17, backups
     finally:
         conn.close()
 

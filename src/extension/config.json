@@ -10,6 +10,6 @@
   "participant_name": "[data-participant-name]",
   "participant_linkedin_url": "[data-profile-url]",
   "max_conversation_age_days": 365,
-  "filter_by_ideas": true,
+  "filter_by_ideas": false,
   "ideas_api_url": "http://localhost:8000/api/ideas"
 }

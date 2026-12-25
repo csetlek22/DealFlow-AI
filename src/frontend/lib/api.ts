@@ -1,4 +1,7 @@
 export interface Conversation {
+  last_direction?: 'inbound' | 'outbound' | 'unknown';
+  last_inferred?: boolean;
+  suggested_idea?: string | null;
   prospect_id: string;
   person_name: string | null;
   person_title: string | null;
@@ -16,8 +19,10 @@ export interface ConversationsResponse {
 }
 
 export interface Message {
+  sender?: string;
+  inferred?: boolean;
   id: string;
-  direction: 'inbound' | 'outbound';
+  direction: 'inbound' | 'outbound' | 'unknown';
   content: string;
   authored_by: string;
   source: string;
@@ -25,6 +30,7 @@ export interface Message {
 }
 
 export interface ConversationDetail {
+  preview?: string;
   prospect_id: string;
   person_name: string | null;
   person_title: string | null;
@@ -34,6 +40,7 @@ export interface ConversationDetail {
   state: string;
   do_not_contact: boolean;
   person_linkedin_url: string | null;
+  conversation_url?: string | null;
   messages: Message[];
 }
 
@@ -45,6 +52,13 @@ export interface Draft {
 }
 
 export interface SyncStatus {
+  scoped_imports?: boolean;
+  last_scan?: {import_id:string; saved:number} | null;
+  fresh_inbox?: boolean;
+  message_count?: number;
+  processing?: boolean;
+  model_enabled?: boolean;
+  last_review?: {drafts?: number; classified?: number; error?: string};
   last_synced_at: string | null;
   conversation_count: number;
 }
@@ -73,19 +87,42 @@ export interface RetryFailedSyncResponse {
 
 const API_BASE = 'http://localhost:8000';
 
-export async function fetchConversations(): Promise<ConversationsResponse> {
-  const response = await fetch(`${API_BASE}/api/conversations`);
+export async function searchMessages(text: string, signal: AbortSignal, importId?: string): Promise<string[]> {
+  const response = await fetch(API_BASE + '/api/conversations/search', {
+    method: 'POST', headers: {'Content-Type':'application/json'}, signal,
+    body: JSON.stringify({text, import_id: importId}),
+  });
+  if (!response.ok) throw new Error('Mesaj araması başarısız oldu.');
+  return (await response.json()).ids;
+}
+
+function conversationScope(importId?: string) {
+  return importId ? '?new_only=true&import_id=' + encodeURIComponent(importId) : '';
+}
+
+export async function fetchConversations(importId?: string): Promise<ConversationsResponse> {
+  const response = await fetch(`${API_BASE}/api/conversations` + conversationScope(importId), {cache:'no-store'});
   if (!response.ok) {
     throw new Error('Failed to fetch conversations');
+  }
+  const result = await response.json();
+  if (importId && result.import_id !== importId) {
+    throw new Error('Sunucu bu aktarımı ayıramadı. DealFlow sunucusunu yeniden başlatın.');
+  }
+  return result;
+}
+
+export async function fetchConversationDetail(prospectId: string, importId?: string): Promise<ConversationDetail> {
+  const response = await fetch(`${API_BASE}/api/conversations/${prospectId}` + conversationScope(importId), {cache:'no-store'});
+  if (!response.ok) {
+    throw new Error('Failed to fetch conversation detail');
   }
   return response.json();
 }
 
-export async function fetchConversationDetail(prospectId: string): Promise<ConversationDetail> {
-  const response = await fetch(`${API_BASE}/api/conversations/${prospectId}`);
-  if (!response.ok) {
-    throw new Error('Failed to fetch conversation detail');
-  }
+export async function suggestIdea(id: string): Promise<{idea_id: string | null}> {
+  const response = await fetch(API_BASE + '/api/conversations/' + id + '/suggest-idea', {method: 'POST'});
+  if (!response.ok) throw new Error('Idea classification unavailable');
   return response.json();
 }
 
@@ -397,6 +434,7 @@ export interface DailyRunsResponse {
 }
 
 export interface StagedDraft {
+  conversation_url?: string | null;
   id: string;
   run_id: string;
   prospect_id: string;
@@ -416,6 +454,8 @@ export interface StagedDraft {
 export interface LatestDailyRunResponse {
   run: DailyRun | null;
   drafts: StagedDraft[];
+  approved?: StagedDraft[];
+  escalated?: StagedDraft[];
 }
 
 export interface StartRunResponse {
@@ -450,6 +490,14 @@ export async function startDailyRun(): Promise<StartRunResponse> {
   if (!response.ok) {
     throw new Error('Failed to start daily run');
   }
+  return response.json();
+}
+
+export async function approveSelected(ids: string[]): Promise<{ approved: string[]; blocked: { reason: string }[] }> {
+  const response = await fetch(API_BASE + '/api/daily-runs/approve-selected', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(ids),
+  });
+  if (!response.ok) throw new Error('Review queue changed. Refresh and retry.');
   return response.json();
 }
 

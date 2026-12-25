@@ -26,3 +26,6 @@ __pycache__/
 
 # Next.js auto-generated
 src/frontend/next-env.d.ts
+
+# Python egg-info
+src/lead_getter.egg-info/
