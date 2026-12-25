@@ -300,3 +300,35 @@ def test_reject_already_rejected(client, conn):
     # Second rejection fails (draft is no longer in 'proposed' state)
     response = client.post(f"/api/daily-runs/{run_id}/reject/{draft_id}")
     assert response.status_code == 400
+
+
+def test_review_only_schedule_and_approval_queue(client, conn):
+    from services import conversation_service, review_run
+    from storage.repositories import prospects
+
+    pid, _ = _seed_prospect(conn)
+    prospects.set_state(conn, pid, "DISCOVERY_ACTIVE")
+    conversation_service.record_message(
+        conn, prospect_id=pid, content="Tell me about the service", direction="inbound"
+    )
+
+    class Model:
+        def with_structured_output(self, schema):
+            self.schema = schema
+            return self
+
+        def invoke(self, prompt):
+            return self.schema(drafts=[{"prospect_id": pid, "message": "Hello there"}])
+
+    run = review_run.prepare(conn, model=Model(), scheduled=True)
+    assert run["write_count"] == 1, run
+    assert review_run.prepare(conn, model=Model(), scheduled=True) is None
+    assert client.post("/api/daily-runs/start").json()["run"]["write_count"] == 0
+    draft = client.get("/api/daily-runs/latest").json()["drafts"][0]
+    assert client.get(f"/api/conversations/{pid}/draft").json()["content"] == "Hello there"
+    result = client.post("/api/daily-runs/approve-selected", json=[draft["id"]])
+    assert result.json()["approved"] == [draft["id"]]
+    client.post("/api/daily-runs/start")
+    queue = client.get("/api/daily-runs/latest").json()
+    assert not queue["drafts"] and queue["approved"][0]["id"] == draft["id"]
+    assert len(conversation_service.list_events(conn, pid)) == 1

@@ -5,28 +5,27 @@
   "description": "Reads LinkedIn conversations and syncs them to DealFlow AI",
   "permissions": [
     "activeTab",
-    "storage"
+    "storage",
+    "scripting",
+    "alarms",
+    "notifications"
   ],
   "host_permissions": [
     "https://www.linkedin.com/*",
     "http://localhost:8000/*"
   ],
+  "externally_connectable": {
+    "matches": ["http://localhost/*", "http://127.0.0.1/*"]
+  },
   "action": {
     "default_popup": "popup.html"
   },
   "background": {
     "service_worker": "background.js"
   },
-  "content_scripts": [
-    {
-      "matches": ["https://www.linkedin.com/*"],
-      "js": ["content.js"],
-      "run_at": "document_idle"
-    }
-  ],
   "web_accessible_resources": [
     {
-      "resources": ["config.json"],
+      "resources": ["config.json", "content.js"],
       "matches": ["https://www.linkedin.com/*"]
     }
   ]

@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import ConversationsPage from '../app/conversations/page';
 import * as api from '../lib/api';
@@ -67,6 +67,7 @@ describe('ConversationsPage', () => {
       created_at: '2024-01-01T00:00:00Z',
     });
     mockFetchSyncStatus.mockResolvedValue({
+      scoped_imports: true,
       last_synced_at: '2024-01-01T00:00:00Z',
       conversation_count: 1,
     });
@@ -75,6 +76,7 @@ describe('ConversationsPage', () => {
       total: 0,
     });
     mockRetryFailedSync.mockResolvedValue({
+      conversation_url: 'https://www.linkedin.com/messaging/thread/test',
       id: 'fs1',
       status: 'pending_retry',
       retry_count: 0,
@@ -96,16 +98,68 @@ describe('ConversationsPage', () => {
     mockOpenConversationUrl.mockImplementation(() => {});
   });
 
+  it('changes the daily import setting without reading messages immediately', async () => {
+    const user = userEvent.setup();
+    mockTriggerSync.mockImplementation(async (type, limits) => ({
+      synced: 0, failed: 0, limits, dailyEnabled: type === 'ENABLE_AUTOMATION',
+    }));
+    render(<ConversationsPage />);
+    const checkbox = await screen.findByRole('checkbox', {name:/Her gün/});
+    await user.click(checkbox);
+    await waitFor(() => expect(checkbox).toBeChecked());
+    await user.click(checkbox);
+    await waitFor(() => expect(checkbox).not.toBeChecked());
+    expect(mockTriggerSync).toHaveBeenCalledWith('DISABLE_AUTOMATION');
+    expect(mockTriggerSync).not.toHaveBeenCalledWith('SYNC_ALL');
+  });
+
   it('loads and displays conversations from backend', async () => {
     render(<ConversationsPage />);
+    await userEvent.click(await screen.findByText('Geçmişi göster'));
 
     await waitFor(() => {
-      expect(screen.getByText('John Doe')).toBeInTheDocument();
+      expect(within(screen.getByRole('complementary')).getByText('John Doe')).toBeInTheDocument();
     });
 
     expect(screen.getByText('Test Idea - Test Org')).toBeInTheDocument();
-    expect(screen.getByText('Hello there')).toBeInTheDocument();
+    expect(within(screen.getByRole('complementary')).getByText('Hello there')).toBeInTheDocument();
     expect(screen.getByText('2 msgs')).toBeInTheDocument();
+  });
+
+  it('starts with new messages, switches to archive and saves both caps', async () => {
+    const user = userEvent.setup();
+    mockTriggerSync.mockImplementation(async (_type, limits) => ({synced:0, failed:0, limits}));
+    render(<ConversationsPage />);
+    const count = await screen.findByRole('spinbutton', {name:'Son görüşme sayısı'});
+    expect(count).toHaveValue(10);
+    expect(mockFetchConversations).not.toHaveBeenCalled();
+    expect(mockFetchConversationDetail).not.toHaveBeenCalled();
+    expect(mockTriggerSync).not.toHaveBeenCalledWith('SYNC_ALL');
+    expect(screen.queryByText('John Doe')).not.toBeInTheDocument();
+    await user.clear(count);
+    await user.type(count, '4');
+    await user.click(screen.getByText('Sınırları kaydet'));
+    expect(mockTriggerSync).toHaveBeenCalledWith('SET_LIMITS', {threads:4, messages:10});
+    await user.click(screen.getByText('Geçmişi göster'));
+    expect(mockFetchConversations).toHaveBeenCalledWith(undefined);
+  });
+
+  it('opens the local archive link without requesting a LinkedIn scan', async () => {
+    window.history.replaceState(null, '', '/conversations#gecmis');
+    render(<ConversationsPage />);
+    await screen.findByText('Kayıtlı geçmiş');
+    expect(mockFetchConversations).toHaveBeenCalledWith(undefined);
+    expect(mockTriggerSync).not.toHaveBeenCalledWith('SYNC_ALL');
+    expect(window.location.hash).toBe('');
+  });
+
+  it('opens the last saved batch on demand after a restart', async () => {
+    mockFetchSyncStatus.mockResolvedValue({last_synced_at:null, conversation_count:10,
+      last_scan:{import_id:'persisted', saved:2}});
+    render(<ConversationsPage />);
+    await userEvent.click(await screen.findByText('Son aktarımı aç'));
+    expect(mockFetchConversations).toHaveBeenCalledWith('persisted');
+    expect(mockTriggerSync).not.toHaveBeenCalledWith('SYNC_ALL');
   });
 
   it('displays sync status', async () => {
@@ -116,18 +170,61 @@ describe('ConversationsPage', () => {
     });
   });
 
-  it('triggers sync when "Senkronize Et" button is clicked', async () => {
+  it('loads only the scan that was just requested and forgets it on reopen', async () => {
+    const user = userEvent.setup();
+    mockTriggerSync.mockImplementation(async (type, limits) => ({
+      synced:0, failed:0, limits, running:type === 'SYNC_ALL', importId:'current'
+    }));
+    const page = render(<ConversationsPage />);
+    await user.click(await screen.findByRole('button', {name:/Senkronize Et/i}));
+    expect(mockTriggerSync).toHaveBeenCalledWith('SYNC_ALL');
+    await within(screen.getByRole('complementary')).findByText('John Doe');
+    expect(mockFetchConversations).toHaveBeenCalledWith('current');
+    expect(mockFetchConversationDetail).toHaveBeenCalledWith('p1', 'current');
+    page.unmount();
+    mockFetchConversations.mockClear();
+    render(<ConversationsPage />);
+    await screen.findByText('Aktarım bekleniyor');
+    expect(mockFetchConversations).not.toHaveBeenCalled();
+    expect(screen.queryByText('John Doe')).not.toBeInTheDocument();
+  });
+
+  it('never says nothing was saved when the worker reports 23 and the scan is missing', async () => {
+    mockFetchConversations.mockResolvedValue({conversations:[],total:0});
+    mockTriggerSync.mockImplementation(async (type, limits) => ({
+      synced:0, failed:0, limits, running:type==='SYNC_ALL', importId:'scan', saved:23, processed:10, total:10
+    }));
+    render(<ConversationsPage />);
+    await userEvent.click(await screen.findByRole('button', {name:/senkronize et/i}));
+    expect(await screen.findByText(/23 mesaj kaydedildi/)).toBeInTheDocument();
+    expect(screen.queryByText(/yeni mesaj kaydedilmedi/i)).not.toBeInTheDocument();
+    expect(mockFetchConversations).not.toHaveBeenCalledWith(undefined);
+    await userEvent.click(screen.getByText('Geçmişi göster'));
+    expect(mockFetchConversations).toHaveBeenCalledWith(undefined);
+  });
+
+  it('adopts a completed scan even if it finishes before the first poll', async () => {
+    mockTriggerSync.mockResolvedValueOnce({synced:0, failed:0, running:true})
+      .mockResolvedValue({synced:0, failed:0, running:false, importId:'completed', saved:2, processed:1, total:1});
+    render(<ConversationsPage />);
+    await waitFor(() => expect(mockFetchConversations).toHaveBeenCalledWith('completed'));
+    expect(await within(screen.getByRole('complementary')).findByText('John Doe')).toBeInTheDocument();
+  });
+
+  it('stops before opening LinkedIn if port 8000 serves an older API', async () => {
+    mockFetchSyncStatus.mockResolvedValue({last_synced_at:null, conversation_count:0});
+    render(<ConversationsPage />);
+    await userEvent.click(await screen.findByRole('button', {name:/senkronize et/i}));
+    expect(await screen.findByText(/Eski DealFlow sunucusu/)).toBeInTheDocument();
+    expect(mockTriggerSync).not.toHaveBeenCalledWith('SYNC_ALL');
+  });
+
+  it('blocks unbounded sync with an outdated extension', async () => {
     const user = userEvent.setup();
     render(<ConversationsPage />);
-
-    await waitFor(() => {
-      expect(screen.getByText('John Doe')).toBeInTheDocument();
-    });
-
-    const syncButton = screen.getByRole('button', { name: /Senkronize Et/i });
-    await user.click(syncButton);
-
-    expect(mockTriggerSync).toHaveBeenCalled();
+    await user.click(await screen.findByRole('button', {name:/senkronize et/i}));
+    expect(await screen.findByText(/eklentisini yenileyin/i)).toBeInTheDocument();
+    expect(mockTriggerSync).not.toHaveBeenCalledWith('SYNC_ALL');
   });
 
   it('copies draft text and opens URL when "Kopyala ve Ac" button is clicked', async () => {
@@ -139,6 +236,7 @@ describe('ConversationsPage', () => {
 
     const user = userEvent.setup();
     render(<ConversationsPage />);
+    await userEvent.click(await screen.findByText('Geçmişi göster'));
 
     await waitFor(() => {
       expect(screen.getByText('Draft message text')).toBeInTheDocument();
@@ -155,6 +253,7 @@ describe('ConversationsPage', () => {
 
   it('shows message history', async () => {
     render(<ConversationsPage />);
+    await userEvent.click(await screen.findByText('Geçmişi göster'));
 
     await waitFor(() => {
       expect(screen.getByText('Contact')).toBeInTheDocument();
@@ -199,6 +298,7 @@ describe('ConversationsPage - Failed Syncs', () => {
     });
     mockFetchDraft.mockRejectedValue(new Error('No draft'));
     mockFetchSyncStatus.mockResolvedValue({
+      scoped_imports: true,
       last_synced_at: '2024-01-01T00:00:00Z',
       conversation_count: 1,
     });
@@ -228,6 +328,7 @@ describe('ConversationsPage - Failed Syncs', () => {
     });
 
     render(<ConversationsPage />);
+    await userEvent.click(await screen.findByText('Geçmişi göster'));
 
     await waitFor(() => {
       expect(screen.getByText(/1 conversation okunamadi/i)).toBeInTheDocument();
@@ -241,9 +342,10 @@ describe('ConversationsPage - Failed Syncs', () => {
     });
 
     render(<ConversationsPage />);
+    await userEvent.click(await screen.findByText('Geçmişi göster'));
 
     await waitFor(() => {
-      expect(screen.getByText('John Doe')).toBeInTheDocument();
+      expect(within(screen.getByRole('complementary')).getByText('John Doe')).toBeInTheDocument();
     });
 
     expect(screen.queryByText(/conversation okunamadi/i)).not.toBeInTheDocument();
@@ -273,6 +375,7 @@ describe('ConversationsPage - Failed Syncs', () => {
     });
 
     render(<ConversationsPage />);
+    await userEvent.click(await screen.findByText('Geçmişi göster'));
 
     await waitFor(() => {
       expect(screen.getByText(/2 conversation okunamadi/i)).toBeInTheDocument();
@@ -305,6 +408,7 @@ describe('ConversationsPage - Failed Syncs', () => {
     });
 
     render(<ConversationsPage />);
+    await userEvent.click(await screen.findByText('Geçmişi göster'));
 
     await waitFor(() => {
       expect(screen.getByText(/1 conversation okunamadi/i)).toBeInTheDocument();
@@ -335,6 +439,7 @@ describe('ConversationsPage - Failed Syncs', () => {
     });
 
     render(<ConversationsPage />);
+    await userEvent.click(await screen.findByText('Geçmişi göster'));
 
     await waitFor(() => {
       expect(screen.getByText(/1 conversation okunamadi/i)).toBeInTheDocument();
@@ -385,6 +490,7 @@ describe('ConversationsPage - Reclassify', () => {
     });
     mockFetchDraft.mockRejectedValue(new Error('No draft'));
     mockFetchSyncStatus.mockResolvedValue({
+      scoped_imports: true,
       last_synced_at: '2024-01-01T00:00:00Z',
       conversation_count: 1,
     });
@@ -410,12 +516,13 @@ describe('ConversationsPage - Reclassify', () => {
 
   it('renders the idea dropdown with active ideas', async () => {
     render(<ConversationsPage />);
+    await userEvent.click(await screen.findByText('Geçmişi göster'));
 
     await waitFor(() => {
-      expect(screen.getByText('John Doe')).toBeInTheDocument();
+      expect(within(screen.getByRole('complementary')).getByText('John Doe')).toBeInTheDocument();
     });
 
-    const select = screen.getByRole('combobox') as HTMLSelectElement;
+    const select = await screen.findByRole('combobox') as HTMLSelectElement;
     expect(select).toBeInTheDocument();
     expect(select.value).toBe('idea1');
 
@@ -428,12 +535,13 @@ describe('ConversationsPage - Reclassify', () => {
   it('calls reclassifyConversation when idea is changed', async () => {
     const user = userEvent.setup();
     render(<ConversationsPage />);
+    await userEvent.click(await screen.findByText('Geçmişi göster'));
 
     await waitFor(() => {
-      expect(screen.getByText('John Doe')).toBeInTheDocument();
+      expect(within(screen.getByRole('complementary')).getByText('John Doe')).toBeInTheDocument();
     });
 
-    const select = screen.getByRole('combobox') as HTMLSelectElement;
+    const select = await screen.findByRole('combobox') as HTMLSelectElement;
     await user.selectOptions(select, 'idea2');
 
     expect(mockReclassifyConversation).toHaveBeenCalledWith('p1', 'idea2');

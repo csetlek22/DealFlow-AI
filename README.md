@@ -24,6 +24,47 @@ The application has two cooperating surfaces:
 > unattended writes yet. A user-initiated static export can be imported, but
 > that is **not** a live sync. See ADR-003 (supersedes ADR-001).
 
+## LinkedIn inbox on Windows
+
+Install Python dependencies from `requirements.txt` in `.venv` and run `npm ci`
+in `src/frontend`. Load `src/extension` as an unpacked Chrome extension or reload
+it after an update. Refresh existing LinkedIn tabs. If the extension ID differs,
+set `NEXT_PUBLIC_DEALFLOW_EXTENSION_ID` in `src/frontend/.env.local`.
+
+Double-click **DealFlow.bat** in the project root or run `./go` in Git Bash.
+Both shortcuts enable DeepSeek inbox suggestions and open
+[Conversations](http://localhost:3000/conversations). Keep the terminal open.
+Press Ctrl+C to stop. The launcher currently uses an isolated
+`dealflow-inbox.db` for both sync and review. It persists between launches.
+Opening Conversations does not start a LinkedIn scan. The default view starts
+empty and shows only messages newly saved by the current scan. Reloading the
+page clears this view without deleting stored records. Daily automation runs
+independently when enabled.
+**Geçmişi göster** opens stored history. Use the two number fields to set
+the maximum number of recent threads and visible messages per thread (1–100,
+default 10 each). Manual and daily bulk checks share these settings in Chrome.
+Checks follow the current LinkedIn list order and skip older history pages.
+They still open recent threads to detect changes and can mark them read.
+To return to the original database explicitly, run
+`.\Start-DealFlow.ps1 -UseMainDatabase -OpenBrowser` in PowerShell.
+Use **Son görüşmeleri senkronize et** for an immediate import or enable the
+daily checkbox. Chrome checks one minute after enabling and every 15 minutes
+thereafter for a daily run after 09:00 local time. Keep Chrome signed in with
+at most one messaging tab. The extension opens one if necessary. Opening threads
+can mark them read. Only threads and history available through the current list
+are accessible. Resolve login or security prompts yourself before restarting.
+
+These shortcuts send the first five messages of unlabeled individual inbox
+threads to DeepSeek for topic suggestions. This can incur provider charges.
+For local inbox suggestions, run `.\Start-DealFlow.ps1` in PowerShell
+with `DEALFLOW_CLASSIFY_INBOX` unset and open the page manually.
+The separate reply copilot uses the configured model and `DEEPSEEK_API_KEY`
+for eligible CRM histories after imports and on subsequent days. Only main
+database mode also reviews stored history on startup. The launcher verifies
+its own API instance on port 8000 and stops it when the launcher exits.
+Review proposed
+replies in [Daily Run](http://localhost:3000/daily-run). No automatic sending.
+
 ## What it does
 
 - **Company discovery** via the Tavily search API (with DuckDuckGo fallback).

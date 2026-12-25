@@ -36,12 +36,16 @@ def list_events(conn, prospect_id):
     ).fetchall()
 
 
-def list_conversations(conn):
+def list_conversations(conn, *, include_imports=False):
     """Return accepted contacts (post-acceptance states) with their context.
 
     A contact appears once it has cleared the acceptance gate, whether or not
     any message has been recorded yet, so the first message can be entered.
     """
+    imported = (
+        "OR EXISTS (SELECT 1 FROM conversation_sync_state s WHERE s.prospect_id=p.id) "
+        if include_imports else ""
+    )
     return conn.execute(
         "SELECT "
         "  p.id AS prospect_id, p.idea_id, p.organization_id, p.person_id, "
@@ -54,7 +58,7 @@ def list_conversations(conn):
         "JOIN ideas i ON i.id = p.idea_id "
         "JOIN organizations o ON o.id = p.organization_id "
         "LEFT JOIN people pe ON pe.id = p.person_id "
-        f"WHERE p.state IN ({_POST_ACCEPTANCE}) "
+        f"WHERE p.state IN ({_POST_ACCEPTANCE}) {imported}"
         "ORDER BY p.updated_at DESC"
     ).fetchall()
 

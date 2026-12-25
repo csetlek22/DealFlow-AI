@@ -42,7 +42,7 @@ ERROR_MISSING_CREDENTIALS = "missing-credentials"
 
 
 def stage_idea_replies(conn, *, run_id, idea_id, model, actor="user",
-                       write_budget=None):
+                       write_budget=None, eligible=None):
     """Stage one Idea's reply drafts from a single structured Copilot call.
 
     Returns ``{"drafts": [...], "error": None, "truncated": bool}`` on
@@ -62,6 +62,8 @@ def stage_idea_replies(conn, *, run_id, idea_id, model, actor="user",
         raise ValueError(f"Idea not found: {idea_id}")
     config, _ = idea_service.get_playbook_config(conn, idea_id)
     batch = _build_batch(conn, idea_id)
+    if eligible is not None:
+        batch = [entry for entry in batch if entry["prospect_id"] in eligible]
     if not batch:
         # Nothing stored for this Idea: no call, nothing to stage.
         return {"drafts": [], "error": None, "truncated": False}
@@ -109,6 +111,15 @@ def stage_idea_replies(conn, *, run_id, idea_id, model, actor="user",
     now = now_iso()
     try:
         for entry in batch:
+            if eligible is not None:
+                # A new sync or operator decision during the model call invalidates the reply.
+                pid = entry["prospect_id"]
+                current = events_repo.list_events(conn, pid)
+                latest = drafts_repo.latest(conn, pid)
+                if not current or (current[-1]["id"], latest["id"] if latest else None) != eligible[pid]:
+                    continue
+                if prospects_repo.get_prospect(conn, pid)["idea_id"] != idea_id:
+                    continue
             message = wanted.get(entry["prospect_id"])
             if entry["escalation"]:
                 # Operator-judgment trigger wins over any drafted message:

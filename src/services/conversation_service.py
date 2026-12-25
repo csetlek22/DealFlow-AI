@@ -96,6 +96,13 @@ def record_message(
                 "created": False,
             }
 
+    if source == "linkedin-export" and actor == "extension" and direction == DIRECTION_OUTBOUND:
+        # Historical evidence is not a new delivery or proof of acceptance.
+        return _append_event(
+            conn, prospect, direction=direction, content=content, authored_by=authored_by,
+            source=source, source_event_key=source_event_key, target=None,
+            action="outbound_history_imported", actor=actor,
+        )
     if direction == DIRECTION_OUTBOUND:
         return _record_outbound(
             conn,
